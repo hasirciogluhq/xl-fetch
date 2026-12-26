@@ -137,6 +137,21 @@ What an attack can do and what stops it: [docs/security.md](docs/security.md).
 - Trust roots or a client certificate for one client only.
 - Brotli and zstd.
 
+## Speed
+
+One thread, 32 fibers, small `GET`s against xl-web v0.6.0 on one thread of the same machine (Apple silicon, macOS, `-O3`). The
+machine was busy (load average 14 to 23), so read these as rough: requests per second differed by up to 2.5 times between runs,
+CPU per request by about 25 %.
+
+| | requests per second | client CPU per request |
+|---|---|---|
+| HTTP/1.1, 32 connections | 12,500 to 31,800 | 16 to 20 µs |
+| HTTP/2 with TLS, 1 connection | 22,200 to 27,400 | 12 to 16 µs |
+| raw sockets without a client library, HTTP/1.1 (one run) | 20,600 | 14 µs |
+
+A profile of the HTTP/1.1 run shows the time in the system calls that wait, read and write. `bench/load.xl` is the load
+generator; the server is `bench/server.xl` of xl-web.
+
 ## Development
 
 ```bash

@@ -1,0 +1,48 @@
+// A load generator on the client: N GET requests of one URL from C fibers on one thread.
+//     xl build -O3 bench/load.xl -o load
+//     /usr/bin/time -p ./load http://127.0.0.1:18089/hello/you 200000 32 [roots.pem]
+// The server is bench/server.xl of xl-web. `time` gives the CPU of the client.
+from "std" import String, println
+from "std/os" import args
+from "std/str/num" import toI64
+from "std/sys" import sysClockNanos
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
+from "../src/index" import Client, describe, trustSetBundle
+
+@entry fn main(argc: i32, argv: **u8) -> i32 {
+    local words = args.fromArgv(argc, argv)
+    local total: i64 = 0
+    local fibers: i64 = 0
+    if words.length() < 4 || !toI64(words.get(2), &total) || !toI64(words.get(3), &fibers) {
+        println("usage: load URL REQUESTS FIBERS [roots.pem]")
+        return 1
+    }
+    if words.length() > 4 { trustSetBundle(words.get(4).cstr()) }
+    local url = words.get(1)
+
+    local ctx = FiberContext()
+    local client = Client(&ctx)
+    local left = total
+    local done: i64 = 0
+    local start = sysClockNanos()
+    for i in 0..fibers as usize {
+        local (c, todo, answered) = (&client, &left, &done)
+        ctx.spawn(move || {
+            while *todo > 0 {
+                *todo -= 1
+                local got = c.get(url)
+                if got.isErr() {
+                    println("{}", describe(got.unwrapErr()))
+                    return
+                }
+                local response = got.unwrap()
+                if response.bytes().isErr() || !response.ok() { return }
+                *answered += 1
+            }
+        })
+    }
+    ctx.run()
+    local ms = (sysClockNanos() - start) / 1000000
+    println("requests {} ms {} rps {} connections {}", done, ms, ms > 0 ? done * 1000 / ms : 0, client.dialed())
+    return 0
+}
