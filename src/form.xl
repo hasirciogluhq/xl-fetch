@@ -118,6 +118,12 @@ fn appendQuoted(out: *String, text: str) {
     assert!(form.encoded.equals("a%20b=1%26c%3D2&%C3%BC=~._-"))
 }
 
+@test fn everyBodyHasItsOwnBoundary() {
+    local first = Multipart()
+    local second = Multipart()
+    assert!(first.boundary.length() == 41 && !first.boundary.equals(&second.boundary))
+}
+
 @test fn aNameCannotStartAPartOfItsOwn() {
     local parts = Multipart()
     parts.add("a\"\r\nX: 1", "v")

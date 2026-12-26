@@ -6,7 +6,7 @@ from "std/os/process" import id, Command
 from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext, Task
 from "github.com/hasirciogluhq/xl-fiber/net" import TlsListener, TlsStream, TcpStream, listenTls
 from "../src/index" import Client, Request, Method, describe, trustSetBundle
-from "fake" import outcome
+from "fake" import outcome, Script
 from "h2server" import serveH2, Seen
 
 /// Relative, because the /tmp of Git Bash is another directory than that of a Windows program.
@@ -72,6 +72,56 @@ fn https(t: *T) {
     })
     ctx.runFor(5000)
     expectEq(t, ctx.pending() as i64, 0)
+}
+
+/// A body that ends with the connection is whole only when TLS said that it ends.
+fn truncated(t: *T) {
+    trustSetBundle(certPath().cstr())
+    local ctx = FiberContext()
+    local l = listen(&ctx, Vec<String>())
+    ctx.spawn(|| {
+        for i in 0..2 {
+            local c = l.accept().unwrap()
+            while c.readLine(1000).unwrap().unwrap().length() > 0 { }
+            c.write(String("HTTP/1.1 200 OK\r\n\r\nhalf of it")).unwrap()
+            if i == 0 { c.link.tcp.close() }        // no close_notify
+        }
+    })
+    ctx.spawn(|| {
+        local client = Client(&ctx)
+        local url = format("https://localhost:{}/", l.port())
+        expectEqStr(t, outcome(client.get(&url)).asStr(), "the TLS connection was cut off")
+        expectEqStr(t, outcome(client.get(&url)).asStr(), "half of it")
+    })
+    ctx.runFor(5000)
+    expectEq(t, ctx.pending() as i64, 0)
+}
+
+/// https to http is followed only when the client says so.
+fn downgrade(t: *T) {
+    trustSetBundle(certPath().cstr())
+    local ctx = FiberContext()
+    local l = listen(&ctx, Vec<String>())
+    local plain = Script(&ctx)
+    plain.add("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nplain")
+    ctx.spawn(|| { plain.serve() })
+    ctx.spawn(|| {
+        for i in 0..2 {
+            local c = l.accept().unwrap()
+            while c.readLine(1000).unwrap().unwrap().length() > 0 { }
+            c.write(format("HTTP/1.1 302 Found\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", &plain.url("/"))).unwrap()
+        }
+    })
+    ctx.spawn(|| {
+        local client = Client(&ctx)
+        local url = format("https://localhost:{}/", l.port())
+        expectEqStr(t, outcome(client.get(&url)).asStr(), "a redirect from https to http is refused")
+        expectEq(t, plain.heads.length() as i64, 0)
+        client.config().allowDowngrade = true
+        expectEqStr(t, outcome(client.get(&url)).asStr(), "plain")
+        plain.listener.close()
+    })
+    ctx.runFor(5000)
 }
 
 /// Runs `body` against a server that speaks HTTP/2 to as many connections as come.
@@ -167,6 +217,8 @@ fn cancelled(t: *T) {
     local seen = Seen()
     withH2(t, 0, &seen, |ctx: *FiberContext, base: String| {
         local client = Client(ctx)
+        // Connect first: the short limits below are for streams, and a handshake can take longer on a busy machine.
+        expectEqStr(t, outcome(client.get(&format("{}/first", &base))).asStr(), "/first")
         local slow = Request(Method.Get, format("{}/slow", &base).asStr())
         slow.timeoutMs = 200
         expectEqStr(t, outcome(client.send(&slow)).asStr(), "timed out")
@@ -245,6 +297,8 @@ fn plainCode(t: *T) {
     suiteInit(&s)
     test(&s, "checks the certificate and keeps the connection", https)
     test(&s, "speaks HTTP/1.1 when HTTP/2 is off", plainCode)
+    test(&s, "refuses a redirect from https to http", downgrade)
+    test(&s, "tells a cut off body from a whole one", truncated)
     test(&s, "sends many requests over one HTTP/2 connection", multiplexed)
     test(&s, "moves large bodies over HTTP/2", largeH2)
     test(&s, "repeats a refused stream and reports a reset one", resetsAndRefusals)

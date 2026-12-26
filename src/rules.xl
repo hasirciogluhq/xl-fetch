@@ -18,10 +18,7 @@ export fn requestUrl(text: str) -> Option<Url> {
             if text[i] == b'@' { return Option.None }
         }
     }
-    switch Url.parse(text) {
-        case Result.Ok(url) { return Option.Some(url) }
-        case Result.Err(_) { return Option.None }
-    }
+    return parseUrl(text)
 }
 
 export fn isRedirect(status: u16) -> bool {
@@ -81,8 +78,16 @@ export fn location(base: *Url, reference: *String) -> Option<Url> {
         }
         if q >= 0 { full.append(ref.asStr()[q as usize..ref.length()]) }
     }
-    switch Url.parse(&full) {
-        case Result.Ok(url) { return Option.Some(url) }
+    return parseUrl(full.asStr())
+}
+
+/// A host with a percent escape is refused: one reader decodes it, the next does not, and they mean two hosts.
+fn parseUrl(text: str) -> Option<Url> {
+    switch Url.parse(text) {
+        case Result.Ok(url) {
+            if url.host.contains("%") { return Option.None }
+            return Option.Some(url)
+        }
         case Result.Err(_) { return Option.None }
     }
 }
@@ -190,7 +195,7 @@ fn follow(base: str, reference: str) -> String {
 
 @test fn aUrlWithUserInfoIsNotSent() {
     assert!(requestUrl("http://a.test/@x?y=@").isSome())
-    for bad in ["http://user@a.test/", "https://a.test:443@b.test/", "http://a.test\\@b.test/", "ftp://a/", "a.test", ""] {
+    for bad in ["http://user@a.test/", "https://a.test:443@b.test/", "http://a.test\\@b.test/", "ftp://a/", "http://a.test%2F127.0.0.1/", "http://a%2eb/","a.test", ""] {
         assert!(requestUrl(*bad).isNone())
     }
 }

@@ -229,6 +229,59 @@ fn bodies(t: *T) {
     expectTrue(t, s.heads.get(4).startsWith("PUT /sized?q=a%20b "))
 }
 
+/// Once dropped on the way to another origin, credentials do not come back when a later redirect leads home.
+fn redirectThereAndBack(t: *T) {
+    local ctx = FiberContext()
+    local home = Script(&ctx)
+    local away = Script(&ctx)
+    local there = away.url("/there")
+    local back = home.url("/back")
+    home.answers.push(moved("302 Found", &there))
+    home.add(OK)
+    away.answers.push(moved("302 Found", &back))
+    ctx.spawn(|| { away.serve() })
+    play(&ctx, &home, || {
+        local client = Client(&ctx)
+        client.config().headers.set("Authorization", "Bearer secret")
+        expectEqStr(t, outcome(client.get(&home.url("/"))).asStr(), "ok")
+        away.listener.close()
+    })
+    expectTrue(t, home.heads.get(0).contains("secret"))
+    expectTrue(t, !away.heads.get(0).contains("secret"))
+    expectTrue(t, home.heads.get(1).startsWith("GET /back "))
+    expectTrue(t, !home.heads.get(1).contains("secret"))
+}
+
+/// A head that two readers could take apart in two ways, or that has no end, is refused.
+fn hostileAnswers(t: *T) {
+    local ctx = FiberContext()
+    local s = Script(&ctx)
+    s.add("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nok<close>")
+    s.add("HTTP/1.1 200 OK\r\nContent-Length: +2\r\n\r\nok<close>")
+    // RFC 9112 section 6.3 lets a client read this by its chunks, but the connection must not be used again.
+    s.add("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 99\r\n\r\n2\r\nok\r\n0\r\n\r\n")
+    s.add("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10000000000000002\r\nok\r\n0\r\n\r\n<close>")
+    s.add("HTTP/1.1 200 OK\r\nX-A : 1\r\nContent-Length: 0\r\n\r\n<close>")
+    s.add("HTTP/1.1 200 OK\r\nContent-Encoding: gzip, gzip, gzip, gzip\r\nContent-Length: 2\r\n\r\nok<close>")
+    local long = String("HTTP/1.1 200 OK\r\nX-Long: ")
+    long.append(&String(100000 as usize, b'a'))
+    long.append("\r\n\r\n<close>")
+    s.answers.push(long)
+    local many = String("HTTP/1.1 200 OK\r\n")
+    for i in 0..200 { many.append("X: 1\r\n") }
+    many.append("\r\n<close>")
+    s.answers.push(many)
+    play(&ctx, &s, || {
+        local client = Client(&ctx)
+        client.config().timeoutMs = 3000
+        local want = ["malformed response", "malformed response", "ok", "malformed response",
+            "malformed response", "the body could not be decoded", "the response is too large", "the response is too large"]
+        for text in want { expectEqStr(t, outcome(client.get(&s.url("/"))).asStr(), *text) }
+        expectEq(t, client.idleCount() as i64, 0)
+    })
+    expectEq(t, s.heads.length() as i64, 8)
+}
+
 /// A field with a line break never reaches the wire.
 fn injection(t: *T) {
     local ctx = FiberContext()
@@ -279,6 +332,8 @@ fn retries(t: *T) {
     test(&s, "follows redirects and changes the method as Fetch does", redirects)
     test(&s, "keeps credentials with their origin", redirectToAnotherOrigin)
     test(&s, "bounds redirects", redirectLimits)
+    test(&s, "does not give credentials back after another origin", redirectThereAndBack)
+    test(&s, "refuses ambiguous and endless heads", hostileAnswers)
     test(&s, "decodes gzip and deflate within a limit", coded)
     test(&s, "reads text and JSON", readers)
     test(&s, "sends forms, multipart and streamed bodies", bodies)
