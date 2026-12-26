@@ -17,7 +17,6 @@ An HTTP client on xl-fiber and xl-http for the xlang programming language.
 - `transport/` moves bytes: `stream.xl` TCP or TLS, `h1.xl` and `h2.xl` one connection, `pool.xl` which one a request gets,
   `body.xl` when it is given back.
 - Protocol code belongs in xl-http, sockets and TLS in xl-fiber. Do not work around a gap there; report it.
-- Import the modules of xl-fiber directly (`.../xl-fiber/runtime`), not its index.
 
 ## Code
 

@@ -1,11 +1,11 @@
 // https against TLS servers on the loopback interface, with a certificate that openssl makes for this run: the checks of the
 // certificate, HTTP/1.1 and HTTP/2 by ALPN, and many requests over one connection.
-from "std" import String, Vec, Result, format, Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectEqStr
+from "std" import String, Vec, Result, Option, format, Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectEqStr
 from "std/io/files" import removeAll
 from "std/os/process" import id, Command
 from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext, Task
 from "github.com/hasirciogluhq/xl-fiber/net" import TlsListener, TlsStream, TcpStream, listenTls
-from "../src/index" import Client, Request, Method, describe, trustSetBundle
+from "../src/index" import Client, Request, Method, BodySource, describe, trustSetBundle
 from "fake" import outcome, Script
 from "h2server" import serveH2, Seen
 
@@ -194,8 +194,27 @@ fn largeH2(t: *T) {
         local response = client.send(&put).unwrap()
         expectEq(t, response.status as i64, 200)
         expectTrue(t, response.bytes().unwrap().equals(&body))
+        local streamed = Request(Method.Put, format("{}/echo", &base).asStr())
+        local pieces = Pieces(80)           // 4 MB, the flow control window of the server many times over
+        streamed.stream(pieces, Option.None)
+        expectEq(t, client.send(&streamed).unwrap().bytes().unwrap().length() as i64, 4000000)
         expectEq(t, client.dialed() as i64, 1)
     })
+}
+
+/// `left` pieces of 50,000 bytes, which is less than the client asks for at once.
+class Pieces {
+    left: i32
+    fn init(self, left: i32) { self.left = left }
+}
+
+impl BodySource for Pieces {
+    fn next(self, into: *String, max: usize) -> Result<usize, i32> {
+        if self.left == 0 { return Result.Ok(0) }
+        self.left--
+        for i in 0..50000 { into.push(b'p') }
+        return Result.Ok(50000)
+    }
 }
 
 /// A refused stream is sent again, whatever the method; a reset one is a failure that leaves the connection usable.
