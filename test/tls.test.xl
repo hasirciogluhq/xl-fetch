@@ -1,14 +1,18 @@
-// https against a TLS server on the loopback interface, with a certificate that openssl makes for this run.
-from "std" import String, format, Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectEqStr
+// https against TLS servers on the loopback interface, with a certificate that openssl makes for this run: the checks of the
+// certificate, HTTP/1.1 and HTTP/2 by ALPN, and many requests over one connection.
+from "std" import String, Vec, Result, format, Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectEqStr
 from "std/io/files" import removeAll
 from "std/os/process" import id, Command
-from "std/tls/truststore" import trustSetBundle
-from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
-from "github.com/hasirciogluhq/xl-fiber/net" import TlsListener, listenTls
-from "../src/index" import Client, describe
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext, Task
+from "github.com/hasirciogluhq/xl-fiber/net" import TlsListener, TlsStream, TcpStream, listenTls
+from "../src/index" import Client, Request, Method, describe, trustSetBundle
+from "fake" import outcome
+from "h2server" import serveH2, Seen
 
 /// Relative, because the /tmp of Git Bash is another directory than that of a Windows program.
 fn directory() -> String { return format("tls-test-{}", id()) }
+
+fn certPath() -> String { return format("{}/cert.pem", &directory()) }
 
 fn makeCert() -> bool {
     local c = Command(String("sh"))
@@ -17,6 +21,16 @@ fn makeCert() -> bool {
     c.arg(String("sh"))
     c.arg(directory())
     return c.start().isNone() && c.wait().success
+}
+
+fn listen(ctx: *FiberContext, protocols: Vec<String>) -> TlsListener {
+    return listenTls(ctx, String("127.0.0.1"), 0, certPath(), format("{}/key.pem", &directory()), protocols).unwrap()
+}
+
+fn h2Only() -> Vec<String> {
+    local protocols = Vec<String>()
+    protocols.push(String("h2"))
+    return protocols
 }
 
 /// Accepts one connection and answers `requests` requests on it. False when the handshake failed.
@@ -35,10 +49,12 @@ fn answer(l: *TlsListener, requests: i32) -> bool {
     return true
 }
 
+/// The first test of this file: the process does not trust the certificate yet.
 fn https(t: *T) {
     local ctx = FiberContext()
-    local l = listenTls(&ctx, String("127.0.0.1"), 0, format("{}/cert.pem", &directory()), format("{}/key.pem", &directory())).unwrap()
+    local l = listen(&ctx, Vec<String>())
     ctx.spawn(|| {
+        expectTrue(t, !answer(&l, 0))
         expectTrue(t, !answer(&l, 0))
         expectTrue(t, answer(&l, 2))
     })
@@ -46,13 +62,180 @@ fn https(t: *T) {
         local client = Client(&ctx)
         local url = format("https://localhost:{}/", l.port())
         expectEqStr(t, describe(client.get(&url).unwrapErr()).asStr(), "TLS handshake or certificate check failed")
-        trustSetBundle(format("{}/cert.pem", &directory()).cstr())
-        expectEqStr(t, client.get(&url).unwrap().body.asStr(), "0")
-        expectEqStr(t, client.get(&url).unwrap().body.asStr(), "1")
-        expectEq(t, client.dialed as i64, 1)
+        trustSetBundle(certPath().cstr())
+        // trusted, but not for this name
+        local other = format("https://127.0.0.1:{}/", l.port())
+        expectEqStr(t, describe(client.get(&other).unwrapErr()).asStr(), "TLS handshake or certificate check failed")
+        expectEqStr(t, outcome(client.get(&url)).asStr(), "0")
+        expectEqStr(t, outcome(client.get(&url)).asStr(), "1")
+        expectEq(t, client.dialed() as i64, 1)
     })
     ctx.runFor(5000)
     expectEq(t, ctx.pending() as i64, 0)
+}
+
+/// Runs `body` against a server that speaks HTTP/2 to as many connections as come.
+fn withH2<F>(t: *T, hold: usize, seen: *Seen, body: F) {
+    trustSetBundle(certPath().cstr())
+    local ctx = FiberContext()
+    local l = listen(&ctx, h2Only())
+    ctx.spawn(|| {
+        while true {
+            local got = l.acceptTcp()
+            if got.isErr() { break }
+            local conn = new TcpStream(&ctx, -1)
+            *conn = got.unwrap()
+            local (listener, record) = (&l, seen)
+            ctx.spawn(move || {
+                local shaken = listener.handshake(conn)
+                delete conn
+                if shaken.isOk() {
+                    record.connections++
+                    local stream = shaken.unwrap()
+                    serveH2(&stream, record, hold)
+                }
+            })
+        }
+    })
+    ctx.spawn(|| {
+        body(&ctx, format("https://localhost:{}", l.port()))
+        l.close()
+    })
+    ctx.runFor(20000)
+    expectEq(t, ctx.pending() as i64, 0)
+}
+
+/// 30 requests at once are answered only when all are there, so they must share one connection.
+fn multiplexed(t: *T) {
+    local seen = Seen()
+    local good = 0
+    withH2(t, 30, &seen, |ctx: *FiberContext, base: String| {
+        local client = Client(ctx)
+        local (c, count, url) = (&client, &good, &base)
+        local tasks = Vec<Task>()
+        for i in 0..30 {
+            local n = i
+            tasks.push(ctx.spawn(move || {
+                local path = format("/{}?hold", n)
+                local response = c.get(&format("{}{}", url, &path)).unwrap()
+                if response.text().unwrap().equals(&path) { *count += 1 }
+            }))
+        }
+        for task in tasks { task.join() }
+        expectEq(t, client.dialed() as i64, 1)
+        expectEq(t, client.idleCount() as i64, 1)
+        local response = client.get(&format("{}/again", &base)).unwrap()
+        expectEqStr(t, response.text().unwrap().asStr(), "/again")
+        expectEq(t, client.dialed() as i64, 1)
+    })
+    expectEq(t, good, 30)
+    expectEq(t, seen.connections as i64, 1)
+}
+
+/// Bodies far over the flow control windows, both ways.
+fn largeH2(t: *T) {
+    local seen = Seen()
+    withH2(t, 0, &seen, |ctx: *FiberContext, base: String| {
+        local client = Client(ctx)
+        local body = String()
+        for i in 0..9000000 { body.push((i % 251) as u8) }
+        local put = Request(Method.Put, format("{}/echo", &base).asStr())
+        put.body = body.clone()
+        local response = client.send(&put).unwrap()
+        expectEq(t, response.status as i64, 200)
+        expectTrue(t, response.bytes().unwrap().equals(&body))
+        expectEq(t, client.dialed() as i64, 1)
+    })
+}
+
+/// A refused stream is sent again, whatever the method; a reset one is a failure that leaves the connection usable.
+fn resetsAndRefusals(t: *T) {
+    local seen = Seen()
+    withH2(t, 0, &seen, |ctx: *FiberContext, base: String| {
+        local client = Client(ctx)
+        local response = client.post(format("{}/refuse", &base).asStr(), "x", "text/plain")
+        expectEqStr(t, outcome(response).asStr(), "/refuse")
+        expectEqStr(t, outcome(client.get(&format("{}/reset", &base))).asStr(), "the connection ended early")
+        expectEqStr(t, outcome(client.get(&format("{}/ok", &base))).asStr(), "/ok")
+        expectEq(t, client.dialed() as i64, 1)
+    })
+    expectEq(t, seen.refused as i64, 1)
+}
+
+/// A request that times out or is closed early cancels its stream and nothing else.
+fn cancelled(t: *T) {
+    local seen = Seen()
+    withH2(t, 0, &seen, |ctx: *FiberContext, base: String| {
+        local client = Client(ctx)
+        local slow = Request(Method.Get, format("{}/slow", &base).asStr())
+        slow.timeoutMs = 200
+        expectEqStr(t, outcome(client.send(&slow)).asStr(), "timed out")
+        client.config().idleMs = 200
+        local half = client.get(&format("{}/half", &base)).unwrap()
+        expectEqStr(t, describe(half.bytes().unwrapErr()).asStr(), "timed out")
+        client.config().idleMs = 30000
+        local (c, url) = (&client, &base)
+        local task = ctx.spawn(move || {
+            expectEqStr(t, outcome(c.get(&format("{}/slow", url))).asStr(), "cancelled")
+        })
+        ctx.sleepFor(100)
+        task.cancel()
+        task.join()
+        expectEqStr(t, outcome(client.get(&format("{}/ok", &base))).asStr(), "/ok")
+        expectEq(t, client.dialed() as i64, 1)
+        ctx.sleepFor(100)
+    })
+    expectEq(t, seen.resets as i64, 3)
+}
+
+/// Requests that wait on one connection while another is cancelled keep going: the one that reads hands over.
+fn leaderLeaves(t: *T) {
+    local seen = Seen()
+    local good = 0
+    withH2(t, 3, &seen, |ctx: *FiberContext, base: String| {
+        local client = Client(ctx)
+        local (c, count, url) = (&client, &good, &base)
+        local first = ctx.spawn(move || {
+            local lost = c.get(&format("{}/slow", url))
+        })
+        ctx.sleepFor(100)
+        local tasks = Vec<Task>()
+        for i in 0..3 {
+            tasks.push(ctx.spawn(move || { if outcome(c.get(&format("{}/a?hold", url))).equals("/a?hold") { *count += 1 } }))
+        }
+        ctx.sleepFor(100)
+        first.cancel()
+        first.join()
+        for task in tasks { task.join() }
+    })
+    expectEq(t, good, 3)
+}
+
+/// After GOAWAY the next request goes out on a new connection.
+fn goAway(t: *T) {
+    local seen = Seen()
+    withH2(t, 0, &seen, |ctx: *FiberContext, base: String| {
+        local client = Client(ctx)
+        expectEqStr(t, outcome(client.get(&format("{}/goaway", &base))).asStr(), "/goaway")
+        ctx.sleepFor(100)
+        expectEqStr(t, outcome(client.get(&format("{}/ok", &base))).asStr(), "/ok")
+        expectEq(t, client.dialed() as i64, 2)
+    })
+    expectEq(t, seen.connections as i64, 2)
+}
+
+/// Without HTTP/2 the client offers no ALPN and a server that speaks only h2 is spoken to in HTTP/1.1, which it refuses.
+fn plainCode(t: *T) {
+    local ctx = FiberContext()
+    local l = listen(&ctx, Vec<String>())
+    ctx.spawn(|| { expectTrue(t, answer(&l, 1)) })
+    ctx.spawn(|| {
+        trustSetBundle(certPath().cstr())
+        local client = Client(&ctx)
+        client.config().http2 = false
+        expectEqStr(t, outcome(client.get(&format("https://localhost:{}/", l.port()))).asStr(), "0")
+    })
+    ctx.runFor(5000)
 }
 
 @entry fn main() -> i32 {
@@ -61,5 +244,12 @@ fn https(t: *T) {
     local s = Suite { }
     suiteInit(&s)
     test(&s, "checks the certificate and keeps the connection", https)
+    test(&s, "speaks HTTP/1.1 when HTTP/2 is off", plainCode)
+    test(&s, "sends many requests over one HTTP/2 connection", multiplexed)
+    test(&s, "moves large bodies over HTTP/2", largeH2)
+    test(&s, "repeats a refused stream and reports a reset one", resetsAndRefusals)
+    test(&s, "cancels a stream and keeps the connection", cancelled)
+    test(&s, "hands the reading over when its fiber is cancelled", leaderLeaves)
+    test(&s, "connects again after GOAWAY", goAway)
     return suiteRun(&s)
 }

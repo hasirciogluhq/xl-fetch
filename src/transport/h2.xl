@@ -1,0 +1,338 @@
+// An HTTP/2 connection shared by the fibers of one context, each with a stream of its own. There is no fiber that only reads:
+// the first fiber that waits reads the next frame and wakes the others, so an idle connection keeps no task alive. Writing is
+// done by a task that lives only while there is something to write, so that a request that is cancelled or out of time
+// cannot leave half a frame on the wire.
+from "std/str/string" import String
+from "std/collections/vec" import Vec
+from "std/collections/option" import Option
+from "std/collections/result" import Result
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext, nowMs
+from "github.com/hasirciogluhq/xl-fiber/sync" import Notify
+from "github.com/hasirciogluhq/xl-fiber/net" import PeerState
+from "github.com/hasirciogluhq/xl-http" import ByteStream, Http2Connection, Http2Role, H2Event, Response, REFUSED_STREAM, CANCEL
+from "stream" import NetStream, budget
+from "outgoing" import Outgoing, Lost, PIECE
+from "../error" import FetchError, httpError
+
+const MAX_STREAMS: usize = 100          // asked of one connection at once, whatever the server allows
+const SEND_PIECE: usize = 65536         // of a body given to the connection at once
+const QUEUE_LIMIT: usize = 1048576      // bytes waiting for the socket before a sender pauses
+const WINDOW: u32 = 4194304             // of one response body under way
+const UNREAD: usize = 16777216          // received and not yet read, of all streams together
+
+struct Ended {
+    id: u32
+    code: u64
+}
+
+/// A connection, made with `new`: `http` borrows it as its stream. It is deleted by the last `release`: the pool holds one,
+/// each stream under way one, and the writing task one.
+export class H2Conn {
+    ctx: *FiberContext
+    net: *NetStream
+    http: *Http2Connection
+    changed: *Notify        // a frame was read, or nobody reads any more
+    wrote: *Notify          // the socket took what was queued
+    out: String             // queued for the socket
+    batch: String           // what the writing task is sending
+    resets: Vec<Ended>      // streams that the peer ended with an error
+    why: FetchError         // of `dead`
+    active: usize           // streams that are taken
+    refs: usize
+    since: i64              // when the last stream ended
+    leading: bool           // a fiber reads
+    writing: bool
+    dead: bool
+
+    fn init(self, ctx: *FiberContext, net: *NetStream) {
+        self.ctx = ctx
+        self.net = net
+        self.http = new Http2Connection(self, Http2Role.Client)
+        self.http.limits.window = WINDOW
+        self.http.limits.maxUnread = UNREAD
+        self.changed = new Notify(ctx)
+        self.wrote = new Notify(ctx)
+        self.out = String()
+        self.batch = String()
+        self.resets = Vec<Ended>()
+        self.why = FetchError.Io
+        self.active = 0
+        self.refs = 1
+        self.since = nowMs()
+        self.leading = false
+        self.writing = false
+        self.dead = false
+    }
+
+    fn drop(self) {
+        if self.http != nil { delete self.http }
+        if self.changed != nil { delete self.changed }
+        if self.wrote != nil { delete self.wrote }
+        if self.net != nil { delete self.net }
+    }
+
+    /// Whether it takes new streams.
+    fn usable(self) -> bool { return !self.dead && self.http.isUsable() }
+
+    fn full(self) -> bool { return self.active >= MAX_STREAMS || self.active as u64 >= self.http.peerStreams }
+
+    /// Takes a stream slot, which holds the connection until `finish`.
+    fn take(self) {
+        self.active++
+        self.refs++
+    }
+
+    /// Nothing more is read or sent; who waits gets `why`.
+    fn die(self, why: FetchError) {
+        if self.dead { return }
+        self.dead = true
+        self.why = why
+        self.net.close()
+        self.changed.notifyAll()
+        self.wrote.notifyAll()
+    }
+
+    /// Starts the writing task when there is something to write and none runs.
+    fn kick(self) {
+        if self.writing || self.dead || self.out.length() == 0 { return }
+        self.writing = true
+        self.refs++
+        local me = self
+        self.ctx.spawn(move || { me.drain() })
+    }
+
+    fn drain(self) {
+        while self.out.length() > 0 && !self.dead {
+            self.batch.clear()
+            self.batch.append(&self.out)
+            self.out.clear()
+            local done: usize = 0
+            while done < self.batch.length() {
+                local sent = self.net.write(self.batch.asStr()[done..self.batch.length()])
+                if sent.isErr() {
+                    self.die(FetchError.Io)
+                    break
+                }
+                done += sent.unwrap()
+            }
+            self.wrote.notifyAll()
+        }
+        self.writing = false
+        release(self)
+    }
+
+    /// Reads frames of an idle connection that have come, so that a GOAWAY or the end of the stream is seen before it is
+    /// used again.
+    fn refresh(self) {
+        if self.leading || self.dead { return }
+        self.leading = true
+        local state = self.net.peerState()
+        local rounds = 0
+        while state == PeerState.Data && !self.dead && rounds < 16 {
+            local got: Result<bool, FetchError> = Result.Ok(true)
+            self.ctx.timeout(100, || { got = self.step() })
+            if got.isErr() { break }
+            state = self.net.peerState()
+            rounds++
+        }
+        if state == PeerState.Closed { self.die(FetchError.Io) }
+        self.leading = false
+        self.changed.notifyAll()
+    }
+
+    /// Reads and handles one frame. An error that only says that the wait was cut short leaves the connection as it was.
+    fn step(self) -> Result<bool, FetchError> {
+        local got = self.http.step()
+        local more = true
+        switch got {
+            case Result.Ok(value) { more = value }
+            case Result.Err(e) {
+                local cause = httpError(&e)
+                if cause != FetchError.TimedOut && cause != FetchError.Cancelled { self.die(cause) }
+                return Result.Err(cause)
+            }
+        }
+        while true {
+            local event = self.http.poll()
+            if event.isNone() { break }
+            switch event.unwrap() {
+                case H2Event.Reset(id, code) { self.resets.push(Ended { id: id, code: code }) }
+                default { }
+            }
+        }
+        if !more { self.die(FetchError.Io) }
+        return Result.Ok(true)
+    }
+
+    /// Suspends until `ready()` says so, reading frames when nobody else does; `until` is on the clock of `nowMs`, 0 is
+    /// none. Frames that are read may let queued bytes go out.
+    fn await<F>(self, until: i64, ready: F) -> Result<bool, FetchError> {
+        while true {
+            if ready() { return Result.Ok(true) }
+            if self.dead { return Result.Err(self.why) }
+            local left = until == 0 ? 0 as i64 : until - nowMs()
+            if until != 0 && left <= 0 { return Result.Err(FetchError.TimedOut) }
+            if !self.leading {
+                self.leading = true
+                local got: Result<bool, FetchError> = Result.Ok(true)
+                if left > 0 { self.ctx.timeout(left, || { got = self.step() }) } else { got = self.step() }
+                self.leading = false
+                self.changed.notifyAll()
+                if got.isErr() {
+                    local cause = got.unwrapErr()
+                    if cause == FetchError.TimedOut || cause == FetchError.Cancelled { return Result.Err(cause) }
+                }
+            } else {
+                local woke = false
+                if left > 0 { self.ctx.timeout(left, || { woke = self.changed.wait() }) } else { woke = self.changed.wait() }
+                if !woke { return Result.Err(self.ctx.cancelled() ? FetchError.Cancelled : FetchError.TimedOut) }
+            }
+        }
+        return Result.Ok(true)
+    }
+
+    fn resetCode(self, id: u32) -> Option<u64> {
+        for ended in self.resets {
+            if ended.id == id { return Option.Some(ended.code) }
+        }
+        return Option.None
+    }
+
+    /// Sends the request on a new stream of the slot that was taken and waits for the head of its response. `id` gets the
+    /// stream, which `finish` gives back; 0 when none was opened.
+    fn send(self, out: Outgoing, idleMs: i64, deadline: i64, id: *u32) -> Result<Response, Lost> {
+        *id = 0
+        if !self.usable() { return Result.Err(Lost { error: FetchError.Io, untouched: true, refused: true }) }
+        local empty = out.source.isNone() && out.body.length() == 0
+        local opened = self.http.request(out.head, empty)
+        if opened.isErr() {
+            local e = opened.unwrapErr()
+            local cause = httpError(&e)
+            local refused = !self.usable()
+            return Result.Err(Lost { error: refused ? FetchError.Io : cause, untouched: refused, refused: refused })
+        }
+        local stream = opened.unwrap()
+        *id = stream
+        if !empty {
+            local sent = self.sendBody(stream, out, idleMs, deadline)
+            if sent.isErr() {
+                return Result.Err(Lost { error: sent.unwrapErr(), untouched: false, refused: false })
+            }
+        }
+        local response: Option<Response> = Option.None
+        local waited = self.await(limitOf(idleMs, deadline), || {
+            response = self.http.takeResponse(stream)
+            return response.isSome() || self.resetCode(stream).isSome()
+        })
+        if response.isSome() { return Result.Ok(response.unwrap()) }
+        local code = self.resetCode(stream)
+        if code.isSome() {
+            local refused = code.unwrap() == REFUSED_STREAM
+            return Result.Err(Lost { error: FetchError.Io, untouched: refused, refused: refused })
+        }
+        local cause = waited.isErr() ? waited.unwrapErr() : FetchError.Io
+        return Result.Err(Lost { error: cause, untouched: cause == FetchError.Io || cause == FetchError.Truncated, refused: false })
+    }
+
+    fn sendBody(self, id: u32, out: Outgoing, idleMs: i64, deadline: i64) -> Result<bool, FetchError> {
+        if out.source.isNone() { return self.push(id, out.body.asStr(), true, idleMs, deadline) }
+        local source = out.source.unwrap()
+        local piece = String()
+        while self.http.takesBody(id) {
+            piece.clear()
+            local got = source.next(&piece, PIECE)
+            if got.isErr() { return Result.Err(FetchError.Request) }
+            if got.unwrap() == 0 { return self.push(id, "", true, idleMs, deadline) }
+            self.push(id, piece.asStr(), false, idleMs, deadline)?
+        }
+        return Result.Ok(true)
+    }
+
+    /// Body bytes, as the windows and the socket allow. A server that answers early stops the body: that is no error.
+    fn push(self, id: u32, data: str, end: bool, idleMs: i64, deadline: i64) -> Result<bool, FetchError> {
+        local sent: usize = 0
+        while true {
+            if data.len > sent {
+                self.await(limitOf(idleMs, deadline), || self.http.sendRoom(id) > 0 || !self.http.takesBody(id))?
+            }
+            if !self.http.takesBody(id) { return Result.Ok(true) }
+            local room = self.http.sendRoom(id)
+            local n = data.len - sent
+            if n > SEND_PIECE { n = SEND_PIECE }
+            if n > room { n = room }
+            local last = end && sent + n == data.len
+            local gave = self.http.send(id, data[sent..sent + n], last)
+            if gave.isErr() {
+                if !self.http.takesBody(id) { return Result.Ok(true) }
+                local e = gave.unwrapErr()
+                return Result.Err(httpError(&e))
+            }
+            sent += n
+            while self.out.length() > QUEUE_LIMIT && !self.dead {
+                local woke = false
+                local ms = budget(idleMs, deadline, nowMs())
+                if ms < 0 { return Result.Err(FetchError.TimedOut) }
+                if ms > 0 { self.ctx.timeout(ms, || { woke = self.wrote.wait() }) } else { woke = self.wrote.wait() }
+                if !woke { return Result.Err(self.ctx.cancelled() ? FetchError.Cancelled : FetchError.TimedOut) }
+            }
+            if sent == data.len { break }
+        }
+        return Result.Ok(true)
+    }
+
+    /// Appends at least one and at most `max` bytes of the response body of a stream; 0 at its end.
+    fn read(self, id: u32, out: *String, max: usize, until: i64) -> Result<usize, FetchError> {
+        local n: usize = 0
+        self.await(until, || {
+            if self.resetCode(id).isSome() { return true }
+            local got = self.http.read(id, out, max)
+            if got.isOk() { n = got.unwrap() }
+            return n > 0 || self.http.hasEnded(id)
+        })?
+        if self.resetCode(id).isSome() { return Result.Err(FetchError.Io) }
+        return Result.Ok(n)
+    }
+
+    /// Gives the slot of a stream back; one whose body was not read to the end is cancelled. `id` 0: none was opened. The
+    /// connection may be gone afterwards.
+    fn finish(self, id: u32, complete: bool) {
+        if id != 0 {
+            if !complete && !self.dead && self.resetCode(id).isNone() { self.http.reset(id, CANCEL) }
+            for i in 0..self.resets.length() {
+                if self.resets.get(i).id == id {
+                    local gone = self.resets.remove(i)
+                    break
+                }
+            }
+        }
+        self.active--
+        self.since = nowMs()
+        release(self)
+    }
+}
+
+/// When a wait that starts now has to end: after `idleMs` without progress, and never past `deadline`.
+export fn limitOf(idleMs: i64, deadline: i64) -> i64 {
+    if idleMs <= 0 { return deadline }
+    local until = nowMs() + idleMs
+    return deadline != 0 && deadline < until ? deadline : until
+}
+
+/// Gives up one hold on a connection.
+export fn release(conn: *H2Conn) {
+    conn.refs--
+    if conn.refs == 0 { delete conn }
+}
+
+impl ByteStream for H2Conn {
+    fn read(self, into: *String, max: usize) -> Result<usize, i32> {
+        self.kick()
+        return self.net.receive(into, max)
+    }
+
+    fn write(self, data: str) -> Result<usize, i32> {
+        self.out.append(data)
+        self.kick()
+        return Result.Ok(data.len)
+    }
+}

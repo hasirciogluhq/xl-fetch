@@ -1,0 +1,111 @@
+// What a caller asks for: a method, a URL, header fields and a body. It is plain data; nothing here sends it.
+from "std/str/string" import String
+from "std/collections/option" import Option
+from "std/collections/result" import Result
+from "std/str/fmtspec" import format
+from "std/encoding/base64" import base64Encode, base64EncodedLen
+from "std/testing/assert" import assert
+from "github.com/hasirciogluhq/xl-http" import Headers, Method
+from "form" import Form, Multipart, appendPair
+
+/// A request body that is produced in pieces, such as a file that is too large to keep in memory.
+export interface BodySource {
+    /// Appends at most `max` bytes to `into` and gives their count; `Ok(0)` is the end. An `Err` ends the request with
+    /// `FetchError.Request`.
+    fn next(self, into: *String, max: usize) -> Result<usize, i32>
+}
+
+export class Request {
+    method: Method
+    url: String
+    headers: Headers
+    body: String
+    source: Option<BodySource>      // in place of `body`; borrowed until the request is sent
+    sourceLength: Option<u64>       // of `source`; unknown sends it in chunks
+    timeoutMs: i64                  // for the whole exchange; below 0 the client's, 0 none
+
+    fn init(self, method: Method, url: str) {
+        self.method = method
+        self.url = String(url)
+        self.headers = Headers()
+        self.body = String()
+        self.source = Option.None
+        self.sourceLength = Option.None
+        self.timeoutMs = -1
+    }
+
+    /// Adds a field. It is checked when the request is sent. `Host`, `Content-Length` and the fields of one connection are
+    /// written by the client and ignored here.
+    fn header(self, name: str, value: str) { self.headers.add(name, value) }
+
+    /// Adds `name=value`, encoded, to the query of the URL.
+    fn query(self, name: str, value: str) {
+        local at = self.url.find("#")
+        local cut = at < 0 ? self.url.length() : at as usize
+        local out = self.url.slice(0, cut)
+        out.push(out.find("?") < 0 ? b'?' : b'&')
+        appendPair(&out, name, value)
+        if cut < self.url.length() { out.append(self.url.asStr()[cut..self.url.length()]) }
+        self.url = out
+    }
+
+    fn basicAuth(self, user: str, password: str) {
+        local plain = String(user)
+        plain.push(b':')
+        plain.append(password)
+        local coded = String(base64EncodedLen(plain.length()), b'=')
+        local n = base64Encode(plain.ptr, plain.length(), coded.ptr)
+        local value = String("Basic ")
+        value.append(coded.asStr()[0..n])
+        self.headers.set("Authorization", &value)
+    }
+
+    fn bearerAuth(self, token: str) {
+        local value = String("Bearer ")
+        value.append(token)
+        self.headers.set("Authorization", &value)
+    }
+
+    /// The body with its `Content-Type`.
+    fn content(self, body: str, contentType: str) {
+        self.body = String(body)
+        self.headers.set("Content-Type", contentType)
+    }
+
+    /// The same for a `String`.
+    fn content(self, body: *String, contentType: str) { self.content(body.asStr(), contentType) }
+
+    /// A JSON text as the body; it is not checked. `JsonWriter` of std/encoding makes one.
+    fn json(self, text: str) { self.content(text, "application/json") }
+    fn json(self, text: *String) { self.content(text.asStr(), "application/json") }
+
+    fn form(self, form: *Form) { self.content(form.encoded.asStr(), "application/x-www-form-urlencoded") }
+
+    fn multipart(self, parts: *Multipart) {
+        self.body = parts.body()
+        local kind = parts.contentType()
+        self.headers.set("Content-Type", &kind)
+    }
+
+    /// A body that `source` gives in pieces; `source` must stay until the request is sent. Such a request is sent once: it
+    /// is not retried, and a redirect that keeps the body is returned as it is.
+    fn stream(self, source: BodySource, length: Option<u64>) {
+        self.source = Option.Some(source)
+        self.sourceLength = length
+    }
+}
+
+@test fn aQueryIsAddedBeforeTheFragment() {
+    local request = Request(Method.Get, "http://a/x#top")
+    request.query("q", "a b&c")
+    request.query("p", "1")
+    assert!(request.url.equals("http://a/x?q=a%20b%26c&p=1#top"))
+}
+
+@test fn basicAuthIsBase64() {
+    local request = Request(Method.Get, "http://a/")
+    request.basicAuth("Aladdin", "open sesame")
+    assert!(request.headers.get("authorization").unwrap().equals("Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ=="))
+    request.bearerAuth("t")
+    assert!(request.headers.count("Authorization") == 1)
+}

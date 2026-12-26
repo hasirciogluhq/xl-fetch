@@ -1,0 +1,234 @@
+// The rules that need no network: where a redirect leads and what goes with it (the Fetch standard, section 4.4, and RFC 3986
+// section 5.2), and what may be sent a second time (RFC 9110 section 9.2.2).
+from "std/str/string" import String
+from "std/collections/vec" import Vec
+from "std/collections/option" import Option
+from "std/collections/result" import Result
+from "std/str/fmtspec" import format
+from "std/testing/assert" import assert
+from "github.com/hasirciogluhq/xl-http" import Headers, Method, Url
+
+/// `text` as a URL; None for another scheme or one with user info, which a reader could take for the host.
+export fn requestUrl(text: str) -> Option<Url> {
+    local all = String(text)
+    local at = all.find("://")
+    if at >= 0 {
+        for i in at as usize + 3..text.len {
+            if text[i] == b'/' || text[i] == b'?' || text[i] == b'#' { break }
+            if text[i] == b'@' { return Option.None }
+        }
+    }
+    switch Url.parse(text) {
+        case Result.Ok(url) { return Option.Some(url) }
+        case Result.Err(_) { return Option.None }
+    }
+}
+
+export fn isRedirect(status: u16) -> bool {
+    return status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+}
+
+/// Whether the redirected request becomes a GET without a body (the Fetch standard, "HTTP-redirect fetch", step 12).
+export fn becomesGet(status: u16, method: *Method) -> bool {
+    local name = method.name()
+    if (status == 301 || status == 302) && name.equals("POST") { return true }
+    return status == 303 && !name.equals("GET") && !name.equals("HEAD")
+}
+
+/// Takes out what must not go on with a redirect: what describes a body that is gone, and the credentials when the next
+/// origin is another one.
+export fn scrub(headers: *Headers, sameOrigin: bool, bodyGone: bool) {
+    if bodyGone {
+        for name in ["content-type", "content-length", "content-encoding", "content-language", "content-location"] {
+            headers.remove(*name)
+        }
+    }
+    if !sameOrigin {
+        for name in ["authorization", "cookie", "proxy-authorization"] { headers.remove(*name) }
+    }
+}
+
+/// The URL that a `Location` of the answer to `base` names; None when it leads nowhere. User info in it is dropped.
+export fn location(base: *Url, reference: *String) -> Option<Url> {
+    local lower = reference.toLowerAscii()
+    local full = String()
+    // Browsers read a backslash in an authority as a slash and would go to another host than this: such a one leads nowhere.
+    local absolute = lower.startsWith("http://") || lower.startsWith("https://")
+    if (absolute || lower.startsWith("//")) && hasBackslashInAuthority(&lower) { return Option.None }
+    if absolute {
+        full = reference.clone()
+    } else if reference.startsWith("//") {
+        full = format("{}:{}", base.https ? "https" : "http", reference)
+    } else {
+        local cut = reference.find("#")
+        local ref = cut < 0 ? reference.clone() : reference.slice(0, cut as usize)
+        local q = ref.find("?")
+        local path = q < 0 ? ref.clone() : ref.slice(0, q as usize)
+        // A `:` before the first `/` is another scheme (RFC 3986 section 4.2).
+        local colon = path.find(":")
+        local slash = path.find("/")
+        if colon >= 0 && (slash < 0 || colon < slash) { return Option.None }
+        full = base.origin()
+        local own = base.path()
+        if path.length() == 0 {
+            if q < 0 { full = base.toString() } else { full.append(&own) }
+        } else {
+            local merged = String()
+            if !path.startsWith("/") { merged.append(own.asStr()[0..own.findLast("/") as usize + 1]) }
+            merged.append(&path)
+            local clean = withoutDots(&merged)
+            full.append(&clean)
+        }
+        if q >= 0 { full.append(ref.asStr()[q as usize..ref.length()]) }
+    }
+    switch Url.parse(&full) {
+        case Result.Ok(url) { return Option.Some(url) }
+        case Result.Err(_) { return Option.None }
+    }
+}
+
+/// Whether a `\` stands between the `//` of `text` and its path, query or fragment.
+fn hasBackslashInAuthority(text: *String) -> bool {
+    local all = text.asStr()
+    local start = text.find("//") as usize + 2
+    for i in start..all.len {
+        if all[i] == b'/' || all[i] == b'?' || all[i] == b'#' { break }
+        if all[i] == b'\\' { return true }
+    }
+    return false
+}
+
+/// `path`, which starts with `/`, with its `.` and `..` segments applied; `..` above the root stays there.
+fn withoutDots(path: *String) -> String {
+    local parts = path.split("/")
+    local kept = Vec<String>()
+    for part, i in parts {
+        local last = i + 1 == parts.length()
+        if part.equals(".") || part.equals("..") {
+            if part.equals("..") && kept.length() > 1 { local gone = kept.pop() }
+            if last { kept.push(String()) }          // `a/.` and `a/..` keep the trailing slash
+        } else {
+            kept.push(part.clone())
+        }
+    }
+    local out = String()
+    for part, i in kept {
+        if i > 0 { out.push(b'/') }
+        out.append(part)
+    }
+    if !out.startsWith("/") { out = format("/{}", &out) }
+    return out
+}
+
+/// Whether sending a request twice does the same as sending it once. A conditional write does not: when the first one was
+/// done and only its answer was lost, the second one is refused, and the caller would take its own write for that of
+/// another.
+export fn isRepeatable(method: *Method, headers: *Headers) -> bool {
+    if method.isSafe() { return true }
+    if !method.isIdempotent() { return false }
+    return !headers.has("If-Match") && !headers.has("If-None-Match")
+}
+
+/// Statuses that say "try again a moment later".
+export fn isPassing(status: u16) -> bool { return status == 429 || status == 502 || status == 503 || status == 504 }
+
+/// The wait before try number `n`, from 1: 100 ms doubled each time, at most `max`, with up to half of it taken off by
+/// `random` so that clients do not come back together.
+export fn backoffMs(n: u32, max: i64, random: u64) -> i64 {
+    local wait: i64 = 100
+    for i in 1..n {
+        if wait >= max { break }
+        wait *= 2
+    }
+    if wait > max { wait = max }
+    return wait - (random % (wait as u64 / 2 + 1)) as i64
+}
+
+/// The seconds of a `Retry-After` field in milliseconds, at most `max`; 0 for none and for a date.
+export fn retryAfterMs(headers: *Headers, max: i64) -> i64 {
+    local field = headers.get("Retry-After")
+    if field.isNone() { return 0 }
+    local seconds: i64 = 0
+    for b in field.unwrap().asStr() {
+        if b < b'0' || b > b'9' { return 0 }
+        seconds = seconds * 10 + (b - b'0') as i64
+        if seconds > max / 1000 { return max }
+    }
+    return seconds * 1000
+}
+
+/// For the tests below; a test build of a program that depends on the package compiles them too.
+fn follow(base: str, reference: str) -> String {
+    local start = Url.parse(base).unwrap()
+    local to = String(reference)
+    local next = location(&start, &to)
+    if next.isNone() { return String("nowhere") }
+    local url = next.unwrap()
+    return url.toString()
+}
+
+@test fn aLocationIsResolvedAgainstTheUrlThatGaveIt() {
+    assert!(follow("https://a.test/x/y?q=1", "https://b.test/z").equals("https://b.test/z"))
+    assert!(follow("https://a.test/x/y", "//b.test/z").equals("https://b.test/z"))
+    assert!(follow("https://a.test/x/y", "/z?k=2#frag").equals("https://a.test/z?k=2"))
+    assert!(follow("https://a.test/x/y", "z").equals("https://a.test/x/z"))
+    assert!(follow("https://a.test/x/y/", "../z").equals("https://a.test/x/z"))
+    assert!(follow("https://a.test/x", "../../../z").equals("https://a.test/z"))
+    assert!(follow("https://a.test/x/y?q=1", "?k=2").equals("https://a.test/x/y?k=2"))
+    assert!(follow("https://a.test/x/y?q=1", "#f").equals("https://a.test/x/y?q=1"))
+    assert!(follow("https://a.test/x", "https://user:secret@b.test/y").equals("https://b.test/y"))
+    // A backslash is no slash here: the host stays the one that answered.
+    assert!(follow("https://a.test/x", "/\\b.test/y").equals("https://a.test/\\b.test/y"))
+    assert!(follow("https://a.test/x", "\\\\b.test").equals("https://a.test/\\\\b.test"))
+}
+
+@test fn aLocationThatIsNoHttpUrlLeadsNowhere() {
+    for bad in ["ftp://b.test/x", "file:///etc/passwd", "/a b", "/a\r\nX: y", "http://a\\@b/", "javascript:alert(1)"] {
+        assert!(follow("https://a.test/x", *bad).equals("nowhere"))
+    }
+}
+
+@test fn aUrlWithUserInfoIsNotSent() {
+    assert!(requestUrl("http://a.test/@x?y=@").isSome())
+    for bad in ["http://user@a.test/", "https://a.test:443@b.test/", "http://a.test\\@b.test/", "ftp://a/", "a.test", ""] {
+        assert!(requestUrl(*bad).isNone())
+    }
+}
+
+@test fn theMethodChangesAsFetchSays() {
+    local post = Method.Post
+    local put = Method.Put
+    local head = Method.Head
+    assert!(becomesGet(301, &post) && becomesGet(302, &post) && becomesGet(303, &put))
+    assert!(!becomesGet(301, &put) && !becomesGet(303, &head) && !becomesGet(307, &post) && !becomesGet(308, &post))
+}
+
+@test fn credentialsStayWithTheirOrigin() {
+    local headers = Headers()
+    for name in ["Authorization", "Cookie", "Proxy-Authorization", "Content-Type", "X-A"] { headers.add(*name, "1") }
+    scrub(&headers, true, false)
+    assert!(headers.length() == 5)
+    scrub(&headers, false, true)
+    assert!(headers.length() == 1 && headers.has("X-A"))
+}
+
+@test fn aConditionalWriteIsNotRepeated() {
+    local put = Method.Put
+    local post = Method.Post
+    local get = Method.Get
+    local headers = Headers()
+    assert!(isRepeatable(&put, &headers) && isRepeatable(&get, &headers) && !isRepeatable(&post, &headers))
+    headers.add("If-None-Match", "*")
+    assert!(!isRepeatable(&put, &headers) && isRepeatable(&get, &headers))
+}
+
+@test fn theWaitDoublesWithinItsBound() {
+    assert!(backoffMs(1, 30000, 0) == 100 && backoffMs(3, 30000, 0) == 400 && backoffMs(40, 30000, 0) == 30000)
+    assert!(backoffMs(1, 30000, 50) == 50)
+    local headers = Headers()
+    assert!(retryAfterMs(&headers, 5000) == 0)
+    headers.add("Retry-After", "2")
+    assert!(retryAfterMs(&headers, 5000) == 2000 && retryAfterMs(&headers, 1000) == 1000)
+    headers.set("Retry-After", "99999999999999999999")
+    assert!(retryAfterMs(&headers, 5000) == 5000)
+}

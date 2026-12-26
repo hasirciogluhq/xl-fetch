@@ -1,0 +1,77 @@
+// What a client and the responses it gave share: the settings, the fiber context and the connections. It lives until the
+// client and every response of it are gone.
+from "std/str/string" import String
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
+from "github.com/hasirciogluhq/xl-http" import Headers
+from "transport/pool" import Pool
+
+/// The settings of a client. Change them before the request they should hold for.
+export class Config {
+    connectMs: i64          // for DNS, TCP and TLS; 0 none
+    idleMs: i64             // without progress on a read or a write; 0 none
+    timeoutMs: i64          // for a whole exchange, from the request to the end of the body; 0 none
+    maxRedirects: u32       // 0 gives 3xx responses back as they are
+    allowDowngrade: bool    // follow a redirect from https to http
+    maxBody: usize          // of a body that `bytes`, `text` or `json` read, and of what a coded body decodes to
+    decompress: bool        // ask for gzip and deflate and decode them
+    http2: bool             // offer HTTP/2 by ALPN
+    retries: u32            // more tries after a connect failure, a lost response or 429, 502, 503 and 504
+    maxRetryWaitMs: i64     // the longest wait between tries, also for `Retry-After`
+    maxIdle: usize          // HTTP/1.1 connections kept per origin
+    maxPerOrigin: usize     // connections per origin; a request waits for a free one
+    keepMs: i64             // how long a connection is kept without a request
+    userAgent: String
+    headers: Headers        // sent with every request that does not have them
+
+    fn init(self) {
+        self.connectMs = 10000
+        self.idleMs = 30000
+        self.timeoutMs = 0
+        self.maxRedirects = 10
+        self.allowDowngrade = false
+        self.maxBody = 67108864
+        self.decompress = true
+        self.http2 = true
+        self.retries = 0
+        self.maxRetryWaitMs = 30000
+        self.maxIdle = 16
+        self.maxPerOrigin = 64
+        self.keepMs = 15000             // shorter than what servers usually grant, so that they are rarely the first to close
+        self.userAgent = String("xl-fetch")
+        self.headers = Headers()
+    }
+}
+
+export class Core {
+    ctx: *FiberContext
+    owned: bool             // the context is the client's own
+    pool: *Pool
+    config: Config
+    dialed: u64             // connections made so far
+
+    fn init(self, ctx: *FiberContext, owned: bool) {
+        self.ctx = ctx
+        self.owned = owned
+        self.pool = new Pool(ctx)
+        self.config = Config()
+        self.dialed = 0
+    }
+
+    fn drop(self) {
+        if self.pool != nil { delete self.pool }
+        if self.owned && self.ctx != nil {
+            if !self.ctx.inFiber() { self.ctx.run() }       // what closing the connections queued
+            delete self.ctx
+        }
+    }
+
+    /// Runs `f` on a fiber: the calling one, or one of its own that is driven until it is done.
+    fn run<F>(self, f: F) {
+        if self.ctx.inFiber() {
+            f()
+            return
+        }
+        self.ctx.spawn(|| { f() })
+        self.ctx.run()
+    }
+}

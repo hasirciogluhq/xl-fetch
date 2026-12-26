@@ -1,0 +1,109 @@
+// The body of one response while it is still on its connection. Reading it to the end, or dropping it, gives the connection
+// or the stream back.
+from "std/str/string" import String
+from "std/collections/result" import Result
+from "h1" import H1Conn
+from "h2" import H2Conn, limitOf
+from "pool" import Pool, Origin
+from "../error" import FetchError, httpError
+
+export class BodyStream {
+    pool: *Pool
+    origin: *Origin
+    h1: *H1Conn             // one of the two while the body is on it
+    h2: *H2Conn
+    id: u32                 // the stream of `h2`
+    idleMs: i64
+    deadline: i64
+    failure: FetchError     // of a body that broke off
+    failed: bool
+
+    fn init(self) {
+        self.pool = nil
+        self.origin = nil
+        self.h1 = nil
+        self.h2 = nil
+        self.id = 0
+        self.idleMs = 0
+        self.deadline = 0
+        self.failure = FetchError.Io
+        self.failed = false
+    }
+
+    fn drop(self) { self.close() }
+
+    fn onH1(self, pool: *Pool, origin: *Origin, c: *H1Conn) {
+        self.pool = pool
+        self.origin = origin
+        self.h1 = c
+        if c.http.isReusable() { self.close() }      // no body at all
+    }
+
+    /// `c` holds a stream slot for this body, which keeps the connection alive until `close`.
+    fn onH2(self, pool: *Pool, origin: *Origin, c: *H2Conn, id: u32) {
+        self.pool = pool
+        self.origin = origin
+        self.h2 = c
+        self.id = id
+    }
+
+    /// Appends at least one and at most `max` bytes; 0 at the end of the body. A body that broke off keeps failing.
+    fn read(self, out: *String, max: usize) -> Result<usize, FetchError> {
+        if self.failed { return Result.Err(self.failure) }
+        if self.h1 != nil {
+            self.h1.net.idleMs = self.idleMs
+            self.h1.net.deadline = self.deadline
+            local got = self.h1.http.read(out, max)
+            switch got {
+                case Result.Ok(n) {
+                    if n == 0 || self.h1.http.isReusable() { self.close() }
+                    return Result.Ok(n)
+                }
+                case Result.Err(e) {
+                    self.fail(httpError(&e))
+                    return Result.Err(self.failure)
+                }
+            }
+        }
+        if self.h2 != nil {
+            local got = self.h2.read(self.id, out, max, limitOf(self.idleMs, self.deadline))
+            if got.isErr() {
+                self.fail(got.unwrapErr())
+                return Result.Err(self.failure)
+            }
+            if got.unwrap() == 0 {
+                self.end(true)
+                return Result.Ok(0)
+            }
+            return got
+        }
+        return Result.Ok(0)
+    }
+
+    fn fail(self, error: FetchError) {
+        self.failure = error
+        self.failed = true
+        if self.h1 != nil {
+            self.pool.discard(self.origin, self.h1)
+            self.h1 = nil
+        }
+        self.end(false)
+    }
+
+    /// Gives back what the body was on. What was not read is lost: an HTTP/1.1 connection with a body left is closed, an
+    /// HTTP/2 stream is cancelled.
+    fn close(self) {
+        if self.h1 != nil {
+            self.pool.give(self.origin, self.h1)
+            self.h1 = nil
+        }
+        self.end(false)
+    }
+
+    fn end(self, complete: bool) {
+        if self.h2 == nil { return }
+        self.h2.finish(self.id, complete)
+        self.h2 = nil
+        self.origin.changed.notifyAll()
+    }
+}

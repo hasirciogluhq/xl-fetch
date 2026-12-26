@@ -1,0 +1,80 @@
+// An HTTP/1.1 connection on its socket, and one request sent on it.
+from "std/str/string" import String
+from "std/collections/option" import Option
+from "std/collections/result" import Result
+from "github.com/hasirciogluhq/xl-http" import ClientConnection, BodySize, Response, HttpError
+from "stream" import NetStream
+from "outgoing" import Outgoing, Lost, PIECE
+from "../error" import FetchError, httpError
+
+/// `http` borrows `net`, so a connection stays at its address: it is made with `new` and passed as a pointer.
+export class H1Conn {
+    net: *NetStream
+    http: ClientConnection
+    since: i64              // when it was last given back
+
+    fn init(self, net: *NetStream) {
+        self.net = net
+        self.http = ClientConnection(net)
+        self.since = 0
+    }
+
+    fn drop(self) {
+        if self.net != nil { delete self.net }
+    }
+
+    /// Sends the request and reads the head of its response. After an error the connection is of no use any more.
+    fn send(self, out: Outgoing) -> Result<Response, Lost> {
+        local before = self.net.received
+        local size = BodySize.Empty
+        if out.source.isSome() {
+            size = out.sourceLength.isSome() ? BodySize.Length(out.sourceLength.unwrap()) : BodySize.Unknown
+        } else if out.body.length() > 0 {
+            size = BodySize.Length(out.body.length() as u64)
+        }
+        local started = self.http.start(out.head, size)
+        if started.isErr() {
+            local e = started.unwrapErr()
+            return Result.Err(Lost { error: httpError(&e), untouched: false, refused: false })
+        }
+        local failed: Option<HttpError> = Option.None
+        local broken = false            // the source of the body failed
+        if out.source.isSome() {
+            local source = out.source.unwrap()
+            local piece = String()
+            while failed.isNone() {
+                piece.clear()
+                local got = source.next(&piece, PIECE)
+                if got.isErr() {
+                    broken = true
+                    break
+                }
+                if got.unwrap() == 0 { break }
+                local wrote = self.http.write(&piece)
+                if wrote.isErr() { failed = Option.Some(wrote.unwrapErr()) }
+            }
+        } else if out.body.length() > 0 {
+            local wrote = self.http.write(out.body)
+            if wrote.isErr() { failed = Option.Some(wrote.unwrapErr()) }
+        }
+        if broken { return Result.Err(Lost { error: FetchError.Request, untouched: false, refused: false }) }
+        if failed.isNone() {
+            local ended = self.http.finish()
+            if ended.isErr() { failed = Option.Some(ended.unwrapErr()) }
+        }
+        // A server may refuse a large body before it has all of it. Its answer says more than the failed write.
+        local got = self.http.readResponse()
+        switch got {
+            case Result.Ok(response) { return Result.Ok(response) }
+            case Result.Err(e) {
+                local cause = httpError(&e)
+                if failed.isSome() {
+                    local first = failed.unwrap()
+                    cause = httpError(&first)
+                }
+                local lost = cause == FetchError.Io || cause == FetchError.Truncated
+                return Result.Err(Lost { error: cause, untouched: lost && self.net.received == before, refused: false })
+            }
+        }
+    }
+}

@@ -1,0 +1,130 @@
+// Request bodies that are built from fields: `application/x-www-form-urlencoded` (also the form of a query) and
+// `multipart/form-data` (RFC 7578).
+from "std/str/string" import String
+from "std/str/fmtspec" import format
+from "std/random/entropy" import randomU64
+from "std/testing/assert" import assert
+
+const HEX: str = "0123456789ABCDEF"
+
+/// Appends `text` percent-encoded: letters, digits and `-._~` stay, so that nothing can end a name or a value early.
+export fn appendEncoded(out: *String, text: str) {
+    for b in text {
+        local plain = b >= b'a' && b <= b'z' || b >= b'A' && b <= b'Z' || b >= b'0' && b <= b'9' || b == b'-' || b == b'.' ||
+            b == b'_' || b == b'~'
+        if plain {
+            out.push(b)
+        } else {
+            out.push(b'%')
+            out.push(HEX[(b >> 4) as usize])
+            out.push(HEX[(b & 15) as usize])
+        }
+    }
+}
+
+/// Appends `name=value`, both encoded.
+export fn appendPair(out: *String, name: str, value: str) {
+    appendEncoded(out, name)
+    out.push(b'=')
+    appendEncoded(out, value)
+}
+
+/// The fields of an HTML form: `req.form(&form)`.
+export class Form {
+    encoded: String
+
+    fn init(self) { self.encoded = String() }
+
+    fn add(self, name: str, value: str) {
+        if self.encoded.length() > 0 { self.encoded.push(b'&') }
+        appendPair(&self.encoded, name, value)
+    }
+}
+
+/// A `multipart/form-data` body, kept in memory: `req.multipart(&parts)`. A large file is better sent with `req.stream`.
+export class Multipart {
+    boundary: String
+    parts: String
+
+    fn init(self) {
+        // 128 bits that nobody can guess, so that no content can hold the boundary.
+        self.boundary = format("xl-fetch-{:016x}{:016x}", randomU64(), randomU64())
+        self.parts = String()
+    }
+
+    fn add(self, name: str, value: str) {
+        self.head(name)
+        self.parts.append("\r\n\r\n")
+        self.parts.append(value)
+        self.parts.append("\r\n")
+    }
+
+    /// A part with a file name. `contentType` without a line break, else the part is sent as `application/octet-stream`.
+    fn file(self, name: str, filename: str, contentType: str, data: str) {
+        self.head(name)
+        self.parts.append("; filename=\"")
+        appendQuoted(&self.parts, filename)
+        local sound = contentType.len > 0
+        for b in contentType {
+            if b < 32 || b == 127 { sound = false }
+        }
+        self.parts.append("\"\r\nContent-Type: ")
+        self.parts.append(sound ? contentType : "application/octet-stream")
+        self.parts.append("\r\n\r\n")
+        self.parts.append(data)
+        self.parts.append("\r\n")
+    }
+
+    fn head(self, name: str) {
+        self.parts.append("--")
+        self.parts.append(&self.boundary)
+        self.parts.append("\r\nContent-Disposition: form-data; name=\"")
+        appendQuoted(&self.parts, name)
+        self.parts.push(b'"')
+    }
+
+    /// The `Content-Type` of the body.
+    fn contentType(self) -> String { return format("multipart/form-data; boundary={}", &self.boundary) }
+
+    /// The whole body.
+    fn body(self) -> String {
+        local out = self.parts.clone()
+        out.append("--")
+        out.append(&self.boundary)
+        out.append("--\r\n")
+        return out
+    }
+}
+
+/// A name in a quoted string, as the HTML standard escapes it: a quote or a line break cannot start a parameter or a part.
+fn appendQuoted(out: *String, text: str) {
+    for b in text {
+        if b == b'"' {
+            out.append("%22")
+        } else if b == b'\r' {
+            out.append("%0D")
+        } else if b == b'\n' {
+            out.append("%0A")
+        } else {
+            out.push(b)
+        }
+    }
+}
+
+@test fn aPairCannotEndEarly() {
+    local form = Form()
+    form.add("a b", "1&c=2")
+    form.add("ü", "~._-")
+    assert!(form.encoded.equals("a%20b=1%26c%3D2&%C3%BC=~._-"))
+}
+
+@test fn aNameCannotStartAPartOfItsOwn() {
+    local parts = Multipart()
+    parts.add("a\"\r\nX: 1", "v")
+    parts.file("f", "x\".txt", "text/plain\r\nX: 2", "data")
+    local body = parts.body()
+    assert!(body.contains("name=\"a%22%0D%0AX: 1\"\r\n\r\nv\r\n"))
+    assert!(body.contains("filename=\"x%22.txt\"\r\nContent-Type: application/octet-stream\r\n\r\ndata\r\n"))
+    local end = format("--{}--\r\n", &parts.boundary)
+    assert!(body.endsWith(end.asStr()))
+}

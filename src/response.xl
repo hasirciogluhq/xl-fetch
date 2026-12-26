@@ -1,0 +1,200 @@
+// A response: its head, and its body, which is read from the connection when it is asked for and decoded on the way.
+from "std/str/string" import String
+from "std/collections/option" import Option
+from "std/collections/result" import Result
+from "std/collections/rc" import Rc
+from "std/collections/vec" import Vec
+from "std/encoding/utf8" import utf8Valid
+from "std/encoding/jsonfull" import jsonValid
+from "github.com/hasirciogluhq/xl-http" import Headers, Method, Version, ContentDecoder, ContentCoding, decodeResponse
+from "github.com/hasirciogluhq/xl-http" import Response as Head, HttpError
+from "core" import Core
+from "transport/body" import BodyStream
+from "error" import FetchError, httpError
+
+const CODED_PIECE: usize = 16384        // of a coded body read at once
+const PLAIN_PIECE: usize = 65536
+const RESERVE: usize = 4194304          // the most room made for an announced length before the bytes came
+const DISCARD: usize = 65536            // of an unwanted body that is read to keep the connection
+
+/// The body is on the connection until `bytes`, `text`, `json` or `read` took it to its end, `close` was called or the
+/// response is gone. Unread, it costs an HTTP/1.1 connection.
+export class Response {
+    status: u16
+    version: Version
+    headers: Headers
+    url: String                     // the one that gave this response, after redirects
+    stream: BodyStream
+    decoder: *ContentDecoder        // nil: the bytes are taken as they are
+    coded: String                   // of `decoder`
+    ended: bool                     // the coded body is at its end
+    core: Rc<Core>                  // keeps the connections alive
+
+    fn init(self, core: Rc<Core>, head: *Head, url: String) {
+        self.status = head.status
+        self.version = head.version
+        self.headers = head.headers.clone()
+        self.url = url
+        self.stream = BodyStream()
+        self.decoder = nil
+        self.coded = String()
+        self.ended = false
+        self.core = core
+    }
+
+    fn drop(self) {
+        self.stream.close()         // before the core, which owns the connections
+        if self.decoder != nil { delete self.decoder }
+    }
+
+    /// True for a 2xx status.
+    fn ok(self) -> bool { return self.status >= 200 && self.status < 300 }
+
+    /// The first value of a field, "" when there is none.
+    fn header(self, name: str) -> String { return self.headers.get(name).unwrapOr(String()) }
+
+    /// Appends at least one and at most `max` decoded bytes to `out`; 0 at the end of the body. For a body of any size;
+    /// `maxBody` still bounds what a coded one decodes to.
+    fn read(self, out: *String, max: usize) -> Result<usize, FetchError> {
+        local got: Result<usize, FetchError> = Result.Ok(0)
+        local core = self.core.get()
+        core.run(|| { got = self.pull(out, max) })
+        return got
+    }
+
+    /// The rest of the body, at most `config.maxBody` bytes.
+    fn bytes(self) -> Result<String, FetchError> {
+        local max = self.core.get().config.maxBody
+        return self.bytes(max)
+    }
+
+    /// The rest of the body, at most `max` bytes; `TooLarge` closes the response.
+    fn bytes(self, max: usize) -> Result<String, FetchError> {
+        local out = String()
+        local failed: Option<FetchError> = Option.None
+        local core = self.core.get()
+        core.run(|| {
+            if self.decoder == nil {
+                local announced = lengthOf(&self.headers)
+                if announced > max as u64 {
+                    self.close()
+                    failed = Option.Some(FetchError.TooLarge)
+                    return
+                }
+                if announced > 0 { out.reserve(announced < RESERVE as u64 ? announced as usize : RESERVE) }
+            }
+            while true {
+                local got = self.pull(&out, PLAIN_PIECE)
+                if got.isErr() {
+                    failed = Option.Some(got.unwrapErr())
+                    return
+                }
+                if got.unwrap() == 0 { return }
+                if out.length() > max {
+                    self.close()
+                    failed = Option.Some(FetchError.TooLarge)
+                    return
+                }
+            }
+        })
+        if failed.isSome() { return Result.Err(failed.unwrap()) }
+        return Result.Ok(out)
+    }
+
+    /// `bytes` that are UTF-8, else `Decode`. No other charset is converted.
+    fn text(self) -> Result<String, FetchError> {
+        local all = self.bytes()?
+        if !utf8Valid(&all) { return Result.Err(FetchError.Decode) }
+        return Result.Ok(all)
+    }
+
+    /// `text` that is one JSON value, else `Decode`. `jsonPointerGet` of std/encoding reads it.
+    fn json(self) -> Result<String, FetchError> {
+        local all = self.text()?
+        if !jsonValid(&all) { return Result.Err(FetchError.Decode) }
+        return Result.Ok(all)
+    }
+
+    /// Gives the connection back; what was not read is lost.
+    fn close(self) { self.stream.close() }
+
+    /// Reads a small body away, so that the connection can be used again, and closes.
+    fn discard(self) {
+        local scratch = String()
+        local total: usize = 0
+        while total <= DISCARD {
+            local got = self.stream.read(&scratch, CODED_PIECE)
+            if got.isErr() || got.unwrap() == 0 { break }
+            total += got.unwrap()
+            scratch.clear()
+        }
+        self.close()
+    }
+
+    /// Decodes from here on, when the body has a coding that is known. `HEAD`, 204 and the like stay as they are.
+    fn decode(self, method: *Method, head: *Head) -> Result<bool, FetchError> {
+        local limit = self.core.get().config.maxBody as u64
+        local made = decodeResponse(method, head, limit)
+        if made.isErr() {
+            local e = made.unwrapErr()
+            return Result.Err(httpError(&e))
+        }
+        local decoder = made.unwrap()
+        if decoder.isSome() {
+            local none = Vec<ContentCoding>()
+            self.decoder = new ContentDecoder(&none, limit)
+            *self.decoder = decoder.unwrap()
+            self.headers = head.headers.clone()      // without the fields that described the coded bytes
+        }
+        return Result.Ok(true)
+    }
+
+    fn pull(self, out: *String, max: usize) -> Result<usize, FetchError> {
+        if self.decoder == nil || max == 0 { return self.stream.read(out, max) }
+        while true {
+            switch self.decoder.read(out, max) {
+                case Result.Ok(made) {
+                    if made > 0 { return Result.Ok(made) }
+                }
+                case Result.Err(e) { return Result.Err(self.spoiled(&e)) }
+            }
+            if self.ended {
+                local done = self.decoder.finish()
+                switch done {
+                    case Result.Ok(_) { return Result.Ok(0) }
+                    case Result.Err(e) { return Result.Err(self.spoiled(&e)) }
+                }
+            }
+            self.coded.clear()
+            local got = self.stream.read(&self.coded, CODED_PIECE)?
+            if got == 0 {
+                self.ended = true
+            } else {
+                switch self.decoder.push(&self.coded) {
+                    case Result.Ok(_) { }
+                    case Result.Err(e) { return Result.Err(self.spoiled(&e)) }
+                }
+            }
+        }
+        return Result.Ok(0)
+    }
+
+    /// A body that does not decode is given up, and every later read says so.
+    fn spoiled(self, error: *HttpError) -> FetchError {
+        local cause = httpError(error)
+        self.stream.fail(cause)
+        return cause
+    }
+}
+
+/// The value of `Content-Length`, 0 when there is none that is a number. xl-http refuses a head with a wrong one.
+export fn lengthOf(headers: *Headers) -> u64 {
+    local field = headers.get("Content-Length")
+    if field.isNone() { return 0 }
+    local value: u64 = 0
+    for b in field.unwrap().asStr() {
+        if b < b'0' || b > b'9' || value > 1844674407370955160 { return 0 }
+        value = value * 10 + (b - b'0') as u64
+    }
+    return value
+}

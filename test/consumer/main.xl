@@ -1,0 +1,39 @@
+// A program that depends on the package by its name, to check that a user can build and run it. It asks a server of its own.
+from "std" import println, String, format, Result
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
+from "github.com/hasirciogluhq/xl-fiber/net" import listenTcp
+from "github.com/hasirciogluhq/xl-fetch" import Client, Request, Form, Method, describe
+
+@entry fn main() -> i32 {
+    local ctx = FiberContext()
+    local server = listenTcp(&ctx, String("127.0.0.1"), 0).unwrap()
+    ctx.spawn(|| {
+        local c = server.accept().unwrap()
+        while true {
+            local line = c.readLine(1000).unwrap().unwrap()
+            if line.length() == 0 { break }
+        }
+        c.write("HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nconsumer")
+        local rest = String()
+        c.readAll(&rest)
+    })
+    local result = 1
+    ctx.spawn(|| {
+        local client = Client(&ctx)
+        local req = Request(Method.Get, format("http://127.0.0.1:{}/", server.port()).asStr())
+        req.query("q", "1")
+        local got = client.send(&req)
+        if got.isErr() {
+            println("{}", describe(got.unwrapErr()))
+            return
+        }
+        local text = got.unwrap().text()
+        if text.isOk() && text.unwrap().equals("consumer") {
+            println("consumer: ok")
+            result = 0
+        }
+        server.close()
+    })
+    ctx.runFor(5000)
+    return result
+}

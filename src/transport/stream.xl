@@ -1,0 +1,143 @@
+// One socket to a server, over TCP or TLS, as the byte stream that xl-http reads and writes. Every wait has a limit of its
+// own and the limit of the request it belongs to. It moves bytes and knows nothing of HTTP.
+from "std/str/string" import String
+from "std/collections/vec" import Vec
+from "std/collections/result" import Result
+from "std/testing/assert" import assert
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext, nowMs
+from "github.com/hasirciogluhq/xl-fiber/fiber" import ERR_TIMED_OUT
+from "github.com/hasirciogluhq/xl-fiber/net" import TcpStream, TlsStream, PeerState, connectTcp, connectTls
+from "github.com/hasirciogluhq/xl-http" import ByteStream
+from "../error" import FetchError, connectError
+
+const TCP_PIECE: usize = 262144     // the most of one write, so that the idle limit means "no progress"
+
+/// How long the next wait may take: `idleMs`, but never past `deadline`. 0 for either means no limit; the result is 0 for
+/// no limit and below 0 when the deadline has passed.
+export fn budget(idleMs: i64, deadline: i64, now: i64) -> i64 {
+    if deadline == 0 { return idleMs }
+    local left = deadline - now
+    if left <= 0 { return -1 }
+    return idleMs == 0 || left < idleMs ? left : idleMs
+}
+
+@test fn aWaitStaysWithinBothLimits() {
+    assert!(budget(30, 0, 1000) == 30 && budget(0, 0, 1000) == 0)
+    assert!(budget(30, 1010, 1000) == 10 && budget(30, 2000, 1000) == 30 && budget(0, 1010, 1000) == 10)
+    assert!(budget(30, 1000, 1000) < 0)
+}
+
+export class NetStream {
+    ctx: *FiberContext
+    tcp: *TcpStream         // one of the two is set
+    tls: *TlsStream
+    idleMs: i64             // for each read and write; 0 is no limit
+    deadline: i64           // on the clock of `nowMs`; 0 is none
+    received: u64           // bytes read so far: tells whether a response began
+
+    fn init(self, ctx: *FiberContext, tcp: *TcpStream, tls: *TlsStream) {
+        self.ctx = ctx
+        self.tcp = tcp
+        self.tls = tls
+        self.idleMs = 0
+        self.deadline = 0
+        self.received = 0
+    }
+
+    fn drop(self) {
+        if self.tcp != nil { delete self.tcp }
+        if self.tls != nil { delete self.tls }
+    }
+
+    /// The protocol that TLS agreed on is HTTP/2.
+    fn isH2(self) -> bool {
+        if self.tls == nil { return false }
+        local protocol = self.tls.protocol()
+        return protocol.equals("h2")
+    }
+
+    /// What an idle connection has to say, without waiting.
+    fn peerState(self) -> PeerState {
+        if self.tls != nil { return self.tls.peerState() }
+        return self.tcp.peerState()
+    }
+
+    /// Closes the socket, which also ends the reads and writes that wait.
+    fn close(self) {
+        if self.tls != nil { self.tls.close() } else { self.tcp.close() }
+    }
+
+    /// `read` with no limit of its own: the limits of the caller's `timeout` hold.
+    fn receive(self, into: *String, max: usize) -> Result<usize, i32> {
+        local got: Result<usize, i32> = Result.Ok(0)
+        if self.tls != nil { got = self.tls.read(into, max) } else { got = self.tcp.read(into, max) }
+        switch got {
+            case Result.Ok(n) {
+                self.received += n as u64
+                return Result.Ok(n)
+            }
+            case Result.Err(code) { return Result.Err(code) }
+        }
+    }
+
+    fn give(self, data: str) -> Result<usize, i32> {
+        local piece = data.len < TCP_PIECE ? data.len : TCP_PIECE
+        if self.tls != nil { return self.tls.write(data[0..piece]) }
+        return self.tcp.write(data[0..piece])
+    }
+}
+
+impl ByteStream for NetStream {
+    fn read(self, into: *String, max: usize) -> Result<usize, i32> {
+        local ms = budget(self.idleMs, self.deadline, nowMs())
+        if ms < 0 { return Result.Err(ERR_TIMED_OUT) }
+        if ms == 0 { return self.receive(into, max) }
+        local answer: Result<usize, i32> = Result.Err(ERR_TIMED_OUT)
+        self.ctx.timeout(ms, || { answer = self.receive(into, max) })
+        return answer
+    }
+
+    fn write(self, data: str) -> Result<usize, i32> {
+        local ms = budget(self.idleMs, self.deadline, nowMs())
+        if ms < 0 { return Result.Err(ERR_TIMED_OUT) }
+        if ms == 0 { return self.give(data) }
+        local answer: Result<usize, i32> = Result.Err(ERR_TIMED_OUT)
+        self.ctx.timeout(ms, || { answer = self.give(data) })
+        return answer
+    }
+}
+
+/// Connects to `host`, a name or an address, within `ms` milliseconds (0: no limit). Over TLS the certificate chain and the
+/// name are checked, and `h2` asks for HTTP/2 by ALPN. The caller owns the stream.
+export fn openStream(ctx: *FiberContext, host: *String, port: u16, tls: bool, h2: bool, ms: i64) -> Result<*NetStream, FetchError> {
+    local code: i32 = ERR_TIMED_OUT
+    local plain: *TcpStream = nil
+    local secure: *TlsStream = nil
+    local connect = || {
+        if tls {
+            local protocols = Vec<String>()
+            if h2 {
+                protocols.push(String("h2"))
+                protocols.push(String("http/1.1"))
+            }
+            local got = connectTls(ctx, host.clone(), port, protocols)
+            if got.isErr() {
+                code = got.unwrapErr()
+                return
+            }
+            secure = new TlsStream(nil)
+            *secure = got.unwrap()
+            return
+        }
+        local got = connectTcp(ctx, host.clone(), port)
+        if got.isErr() {
+            code = got.unwrapErr()
+            return
+        }
+        plain = new TcpStream(ctx, -1)
+        *plain = got.unwrap()
+    }
+    if ms > 0 { ctx.timeout(ms, connect) } else { connect() }
+    if plain == nil && secure == nil { return Result.Err(connectError(code)) }
+    return Result.Ok(new NetStream(ctx, plain, secure))
+}

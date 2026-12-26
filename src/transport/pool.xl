@@ -1,0 +1,212 @@
+// The connections of each origin: which one the next request takes, whether one must be made first, and which are kept. An
+// origin is scheme, host and port, and a connection is never used for another one (RFC 9113 section 9.1.1 allows that for
+// HTTP/2; this does not).
+from "std/str/string" import String
+from "std/collections/vec" import Vec
+from "std/collections/result" import Result
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext, nowMs
+from "github.com/hasirciogluhq/xl-fiber/sync" import Notify
+from "github.com/hasirciogluhq/xl-fiber/net" import PeerState
+from "h1" import H1Conn
+from "h2" import H2Conn, release
+from "../error" import FetchError
+
+export class Origin {
+    key: String
+    idle: Vec<*H1Conn>          // the longest unused first
+    shared: Vec<*H2Conn>
+    busy: usize                 // HTTP/1.1 connections that are out, and those being made
+    dialing: usize
+    plain: bool                 // the last connection made was HTTP/1.1
+    changed: *Notify            // a connection or a stream became free
+
+    fn init(self, ctx: *FiberContext, key: String) {
+        self.key = key
+        self.idle = Vec<*H1Conn>()
+        self.shared = Vec<*H2Conn>()
+        self.busy = 0
+        self.dialing = 0
+        self.plain = false
+        self.changed = new Notify(ctx)
+    }
+
+    fn drop(self) {
+        for c in self.idle { delete *c }
+        for c in self.shared { release(*c) }
+        if self.changed != nil { delete self.changed }
+    }
+}
+
+/// How a request goes out.
+export enum Lease {
+    H1(*H1Conn)
+    H2(*H2Conn)             // one stream of it is taken: `finish` of the connection gives it back
+    Dial                    // make a connection, then say how that went: `madeH1`, `madeH2` or `failed`
+}
+
+/// Used by the fibers of one context.
+export class Pool {
+    ctx: *FiberContext
+    origins: Vec<*Origin>
+    maxIdle: usize              // HTTP/1.1 connections kept per origin
+    maxPerOrigin: usize         // connections per origin, in use or not
+    idleMs: i64                 // how long a connection is kept without a request
+
+    fn init(self, ctx: *FiberContext) {
+        self.ctx = ctx
+        self.origins = Vec<*Origin>()
+        self.maxIdle = 16
+        self.maxPerOrigin = 64
+        self.idleMs = 15000
+    }
+
+    fn drop(self) {
+        for o in self.origins { delete *o }
+    }
+
+    fn origin(self, key: *String) -> *Origin {
+        for o in self.origins {
+            local origin: *Origin = *o
+            if origin.key.equals(key) { return origin }
+        }
+        local made = new Origin(self.ctx, key.clone())
+        self.origins.push(made)
+        return made
+    }
+
+    /// A connection for one request: one that is there, or leave to make one. Waits while the origin has as many as it may
+    /// have. `deadline` 0 is none. A fiber is needed.
+    fn acquire(self, origin: *Origin, h2: bool, deadline: i64) -> Result<Lease, FetchError> {
+        while true {
+            self.sweep(origin)
+            if h2 {
+                for i in 0..origin.shared.length() {
+                    local c: *H2Conn = *origin.shared.get(i)
+                    if !c.usable() || c.full() { continue }
+                    c.take()
+                    if c.active == 1 {
+                        c.refresh()
+                        if !c.usable() {
+                            c.finish(0, false)
+                            break
+                        }
+                    }
+                    return Result.Ok(Lease.H2(c))
+                }
+            }
+            while !origin.idle.isEmpty() {
+                local c: *H1Conn = origin.idle.pop()
+                if c.net.peerState() == PeerState.Quiet {
+                    origin.busy++
+                    return Result.Ok(Lease.H1(c))
+                }
+                delete c
+            }
+            // While the first connection to a server that may speak HTTP/2 is made, others wait to share it.
+            local mayShare = h2 && !origin.plain && origin.dialing > 0
+            if !mayShare && origin.busy + origin.shared.length() < self.maxPerOrigin {
+                origin.busy++
+                origin.dialing++
+                return Result.Ok(Lease.Dial)
+            }
+            local left = deadline == 0 ? 0 as i64 : deadline - nowMs()
+            if deadline != 0 && left <= 0 { return Result.Err(FetchError.TimedOut) }
+            local woke = false
+            if left > 0 { self.ctx.timeout(left, || { woke = origin.changed.wait() }) } else { woke = origin.changed.wait() }
+            if !woke { return Result.Err(self.ctx.cancelled() ? FetchError.Cancelled : FetchError.TimedOut) }
+        }
+        return Result.Err(FetchError.Io)
+    }
+
+    fn madeH1(self, origin: *Origin) {
+        origin.dialing--
+        origin.plain = true
+        origin.changed.notifyAll()
+    }
+
+    /// Keeps a new HTTP/2 connection, with one stream of it taken for the caller.
+    fn madeH2(self, origin: *Origin, c: *H2Conn) {
+        origin.dialing--
+        origin.busy--
+        origin.plain = false
+        c.take()
+        origin.shared.push(c)
+        origin.changed.notifyAll()
+    }
+
+    fn failed(self, origin: *Origin) {
+        origin.dialing--
+        origin.busy--
+        origin.changed.notifyAll()
+    }
+
+    /// Takes back an HTTP/1.1 connection: kept when another request may follow on it, else closed.
+    fn give(self, origin: *Origin, c: *H1Conn) {
+        origin.busy--
+        if c.http.isReusable() && self.maxIdle > 0 {
+            c.since = nowMs()
+            c.net.deadline = 0
+            origin.idle.push(c)
+            if origin.idle.length() > self.maxIdle { delete origin.idle.remove(0) }
+        } else {
+            delete c
+        }
+        origin.changed.notifyAll()
+    }
+
+    fn discard(self, origin: *Origin, c: *H1Conn) {
+        origin.busy--
+        delete c
+        origin.changed.notifyAll()
+    }
+
+    /// Drops the connections that are unusable or were unused for too long.
+    fn sweep(self, origin: *Origin) {
+        local limit = nowMs() - self.idleMs
+        while origin.idle.length() > 0 && (*origin.idle.get(0)).since < limit { delete origin.idle.remove(0) }
+        local i: usize = 0
+        while i < origin.shared.length() {
+            local c: *H2Conn = *origin.shared.get(i)
+            if c.usable() && !(c.active == 0 && c.since < limit) {
+                i++
+                continue
+            }
+            local gone = origin.shared.remove(i)
+            if c.active == 0 { c.die(FetchError.Io) }
+            release(c)
+        }
+    }
+
+    /// Closes the connections that wait for a request.
+    fn closeIdle(self) {
+        for o in self.origins {
+            local origin: *Origin = *o
+            for c in origin.idle { delete *c }
+            origin.idle.clear()
+            local i: usize = 0
+            while i < origin.shared.length() {
+                local c: *H2Conn = *origin.shared.get(i)
+                if c.active > 0 {
+                    i++
+                    continue
+                }
+                local gone = origin.shared.remove(i)
+                c.die(FetchError.Io)
+                release(c)
+            }
+        }
+    }
+
+    /// The number of idle connections, for tests and diagnosis.
+    fn idleCount(self) -> usize {
+        local n: usize = 0
+        for o in self.origins {
+            local origin: *Origin = *o
+            n += origin.idle.length()
+            for c in origin.shared {
+                if (*c).active == 0 { n++ }
+            }
+        }
+        return n
+    }
+}

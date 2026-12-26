@@ -1,7 +1,9 @@
 [package]
-name = "xl-fetch"
-description = "An HTTP/1.1 client for xl-fiber that keeps its connections open"
+name = "github.com/hasirciogluhq/xl-fetch"
+description = "An HTTP client on xl-fiber and xl-http: HTTP/1.1 and HTTP/2, pooled connections, redirects and decompression"
 root = "src"
 
 [dependencies]
-"github.com/hasirciogluhq/xl-fiber" = "v0.3.0"
+"github.com/hasirciogluhq/xl-fiber" = "v0.6.0"
+"github.com/hasirciogluhq/xl-http" = "v0.5.0"
+"github.com/hasirciogluhq/xl-xls" = "v0.4.0"

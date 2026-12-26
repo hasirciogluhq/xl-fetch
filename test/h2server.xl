@@ -1,0 +1,120 @@
+// A scripted HTTP/2 server over TLS on xl-http, for the client tests. What it does is chosen by the path.
+from "std" import String, Vec, Result, Option
+from "github.com/hasirciogluhq/xl-fiber/net" import TlsStream
+from "github.com/hasirciogluhq/xl-http" import ByteStream, Http2Connection, Http2Role, H2Event, Response, Method, INTERNAL_ERROR
+
+/// The TLS stream as xl-http reads and writes it.
+export class Pipe {
+    tls: *TlsStream
+    fn init(self, tls: *TlsStream) { self.tls = tls }
+}
+
+impl ByteStream for Pipe {
+    fn read(self, into: *String, max: usize) -> Result<usize, i32> { return self.tls.read(into, max) }
+    fn write(self, data: str) -> Result<usize, i32> { return self.tls.write(data) }
+}
+
+class Exchange {
+    id: u32
+    path: String
+    body: String            // received, and for `/echo` what goes back
+    ready: bool             // the request is complete
+    started: bool
+    sent: usize
+
+    fn init(self, id: u32, path: String) {
+        self.id = id
+        self.path = path
+        self.body = String()
+        self.ready = false
+        self.started = false
+        self.sent = 0
+    }
+}
+
+/// What the server saw, over all its connections.
+export class Seen {
+    connections: u64
+    requests: u64
+    refused: u64
+    resets: u64             // streams that the client cancelled
+
+    fn init(self) {
+        self.connections = 0
+        self.requests = 0
+        self.refused = 0
+        self.resets = 0
+    }
+}
+
+/// Serves one connection until it ends. `/echo` sends the body back, `/reset` resets the stream, `/refuse` refuses it the
+/// first time, `/slow` never answers, `/goaway` answers and takes no more, `/half` sends a head and no body; any other path
+/// is answered with the path. The requests whose path ends in `?hold` wait until `hold` of them are there.
+export fn serveH2(tls: *TlsStream, seen: *Seen, hold: usize) {
+    local pipe = Pipe(tls)
+    local server = Http2Connection(&pipe, Http2Role.Server)
+    server.limits.maxBody = 1073741824
+    local open = Vec<*Exchange>()
+    local held: usize = 0
+    while true {
+        local got = server.step()
+        if got.isErr() || !got.unwrap() { break }
+        while true {
+            local event = server.poll()
+            if event.isNone() { break }
+            switch event.unwrap() {
+                case H2Event.Request(id) {
+                    local request = server.takeRequest(id).unwrap()
+                    seen.requests++
+                    local exchange = new Exchange(id, request.target.clone())
+                    if request.target.equals("/refuse") && seen.refused == 0 {
+                        seen.refused++
+                        server.refuse(id)
+                    }
+                    if request.target.equals("/reset") { server.reset(id, INTERNAL_ERROR) }
+                    if request.target.endsWith("?hold") { held++ }
+                    open.push(exchange)
+                }
+                case H2Event.Body(id) {
+                    for e in open {
+                        if (*e).id != id { continue }
+                        while server.read(id, &(*e).body, 65536).unwrapOr(0) > 0 { }
+                    }
+                }
+                case H2Event.End(id) {
+                    for e in open {
+                        if (*e).id == id { (*e).ready = true }
+                    }
+                }
+                case H2Event.Reset(id, code) { seen.resets++ }
+                default { }
+            }
+        }
+        for e in open {
+            local x: *Exchange = *e
+            if !x.ready || x.started || x.path.equals("/slow") || x.path.endsWith("?hold") && held < hold { continue }
+            x.started = true
+            if x.path.equals("/goaway") { server.shutdown() }
+            local response = Response(200)
+            if server.respond(x.id, &response, false).isErr() { continue }
+            if !x.path.equals("/echo") {
+                x.body.clear()
+                x.body.append(&x.path)
+            }
+        }
+        for e in open {
+            local x: *Exchange = *e
+            if !x.started || x.path.equals("/half") || !server.takesBody(x.id) { continue }
+            while server.takesBody(x.id) {
+                local room = server.sendRoom(x.id)
+                local n = x.body.length() - x.sent
+                if n > room { n = room }
+                if n > 65536 { n = 65536 }
+                if n == 0 && x.sent < x.body.length() { break }
+                server.send(x.id, x.body.asStr()[x.sent..x.sent + n], x.sent + n == x.body.length())
+                x.sent += n
+            }
+        }
+    }
+    for e in open { delete *e }
+}

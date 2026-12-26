@@ -1,4 +1,9 @@
-// xl-fetch: an HTTP/1.1 client for the fibers of xl-fiber. Request, Response and Headers are the ones of std/http.
-export { Request, Response, Headers } from "std/http"
+// xl-fetch: an HTTP client on xl-fiber and xl-http. The one module users import.
+export { Method, Headers, Version } from "github.com/hasirciogluhq/xl-http"
+export { trustSetBundle, trustSetBundlePem } from "github.com/hasirciogluhq/xl-xls"
+export * from "client"
+export { Config } from "core"
+export * from "request"
+export { Response } from "response"
+export { Form, Multipart } from "form"
 export { FetchError, describe } from "error"
-export { Client } from "client"

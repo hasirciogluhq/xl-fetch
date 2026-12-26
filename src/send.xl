@@ -1,0 +1,259 @@
+// One request from start to end: its fields are completed, it goes out on a connection of the pool, is sent again when that
+// is safe and follows redirects. How bytes move is the business of transport/.
+from "std/str/string" import String
+from "std/collections/option" import Option
+from "std/collections/result" import Result
+from "std/collections/rc" import Rc
+from "std/random/entropy" import randomU64
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext, nowMs
+from "github.com/hasirciogluhq/xl-http" import Headers, Method, Url, ACCEPT_ENCODING
+from "github.com/hasirciogluhq/xl-http" import Request as Wire
+from "core" import Core, Config
+from "request" import Request, BodySource
+from "response" import Response
+from "rules" import requestUrl, isRedirect, becomesGet, scrub, location, isRepeatable, isPassing, backoffMs, retryAfterMs
+from "transport/stream" import NetStream, openStream, budget
+from "transport/h1" import H1Conn
+from "transport/h2" import H2Conn
+from "transport/pool" import Pool, Origin, Lease
+from "transport/outgoing" import Outgoing, Lost
+from "error" import FetchError
+
+const REFUSALS: u32 = 3             // times a request that a server did nothing with goes out again
+
+/// What one exchange sends. A redirect changes it.
+class Plan {
+    url: Url
+    method: String
+    headers: Headers
+    bare: bool                  // the body was dropped by a redirect
+    decode: bool
+    deadline: i64
+
+    fn init(self, url: Url, method: String, headers: Headers) {
+        self.url = url
+        self.method = method
+        self.headers = headers
+        self.bare = false
+        self.decode = false
+        self.deadline = 0
+    }
+}
+
+/// The fields of the request that the client writes itself, which are dropped here.
+fn isOwnField(name: *String) -> bool {
+    for own in ["host", "content-length", "transfer-encoding", "connection", "keep-alive", "proxy-connection", "upgrade",
+        "te", "expect"] {
+        if name.equalsIgnoreCase(*own) { return true }
+    }
+    return false
+}
+
+fn prepare(config: *Config, req: *Request) -> Result<Plan, FetchError> {
+    local url = requestUrl(req.url.asStr())
+    if url.isNone() { return Result.Err(FetchError.Url) }
+    local method = req.method.name()
+    if Method.parse(&method).isNone() { return Result.Err(FetchError.Request) }
+    local headers = Headers()
+    for field in req.headers.items {
+        if !isOwnField(&field.name) { headers.add(&field.name, &field.value) }
+    }
+    for field in config.headers.items {
+        if !isOwnField(&field.name) && !req.headers.has(&field.name) { headers.add(&field.name, &field.value) }
+    }
+    if !headers.has("User-Agent") { headers.add("User-Agent", &config.userAgent) }
+    if !headers.has("Accept") { headers.add("Accept", "*/*") }
+    // A caller that says what it accepts, or asks for a range of the coded bytes, gets them as they come.
+    local decode = config.decompress && !headers.has("Accept-Encoding") && !headers.has("Range")
+    if decode { headers.add("Accept-Encoding", ACCEPT_ENCODING) }
+    local plan = Plan(url.unwrap(), method, headers)
+    plan.decode = decode
+    local total = req.timeoutMs < 0 ? config.timeoutMs : req.timeoutMs
+    plan.deadline = total > 0 ? nowMs() + total : 0
+    return Result.Ok(plan)
+}
+
+/// Sends `req` and gives the response of the last redirect. A fiber is needed.
+export fn perform(core: *Rc<Core>, req: *Request) -> Result<Response, FetchError> {
+    local c = core.get()
+    local prepared = prepare(&c.config, req)
+    if prepared.isErr() { return Result.Err(prepared.unwrapErr()) }
+    local plan = prepared.unwrap()
+    local hops: u32 = 0
+    while true {
+        local response = exchange(core, &plan, req)?
+        if !isRedirect(response.status) || c.config.maxRedirects == 0 { return Result.Ok(response) }
+        local places = response.headers.count("Location")
+        if places == 0 { return Result.Ok(response) }
+        local reference = response.header("Location")
+        if places > 1 || hops == c.config.maxRedirects { return Result.Err(FetchError.Redirect) }
+        local next = location(&plan.url, &reference)
+        if next.isNone() { return Result.Err(FetchError.Redirect) }
+        local target = next.unwrap()
+        if plan.url.https && !target.https && !c.config.allowDowngrade { return Result.Err(FetchError.Downgrade) }
+        local method = Method.parse(&plan.method).unwrap()
+        local gone = becomesGet(response.status, &method)
+        // A streamed body cannot be sent a second time: the caller sees the redirect.
+        if !gone && !plan.bare && req.source.isSome() { return Result.Ok(response) }
+        response.discard()
+        if gone {
+            plan.method = String("GET")
+            plan.bare = true
+        }
+        local old = plan.url.origin()
+        local new_ = target.origin()
+        scrub(&plan.headers, old.equals(&new_), gone)
+        plan.url = target
+        hops++
+    }
+    return Result.Err(FetchError.Redirect)
+}
+
+/// One request of the chain, with the tries that are safe.
+fn exchange(core: *Rc<Core>, plan: *Plan, req: *Request) -> Result<Response, FetchError> {
+    local c = core.get()
+    local tries: u32 = 0            // of `config.retries`
+    local refusals: u32 = 0
+    local stale: usize = 0          // kept connections that turned out to be closed
+    local method = Method.parse(&plan.method).unwrap()
+    local replayable = plan.bare || req.source.isNone()
+    local safe = isRepeatable(&method, &plan.headers)
+    while true {
+        local reused = false
+        local lost = Lost { error: FetchError.Io, untouched: false, refused: false }
+        local got = attempt(core, plan, req, &reused, &lost)
+        local wait: i64 = 0
+        switch got {
+            case Result.Ok(response) {
+                if tries >= c.config.retries || !safe || !replayable || !isPassing(response.status) {
+                    return Result.Ok(response)
+                }
+                wait = backoffMs(tries + 1, c.config.maxRetryWaitMs, randomU64())
+                local asked = retryAfterMs(&response.headers, c.config.maxRetryWaitMs)
+                if asked > wait { wait = asked }
+                if plan.deadline != 0 && nowMs() + wait >= plan.deadline { return Result.Ok(response) }
+                response.discard()
+            }
+            case Result.Err(error) {
+                if lost.refused && replayable && refusals < REFUSALS {
+                    refusals++
+                    continue
+                }
+                if reused && lost.untouched && replayable && safe && stale <= c.config.maxPerOrigin {
+                    stale++
+                    continue
+                }
+                // Nothing was sent when no connection was made; else only what may be repeated goes again.
+                local unsent = error == FetchError.Connect
+                local passing = unsent || safe && (error == FetchError.Io || error == FetchError.TimedOut)
+                if tries >= c.config.retries || !passing || !replayable { return Result.Err(error) }
+                wait = backoffMs(tries + 1, c.config.maxRetryWaitMs, randomU64())
+                if plan.deadline != 0 && nowMs() + wait >= plan.deadline { return Result.Err(error) }
+            }
+        }
+        if !c.ctx.sleepFor(wait) { return Result.Err(c.ctx.cancelled() ? FetchError.Cancelled : FetchError.TimedOut) }
+        tries++
+    }
+    return Result.Err(FetchError.Io)
+}
+
+/// One try on one connection. `reused` says that the connection was there before, `lost` what a failure leaves open.
+fn attempt(core: *Rc<Core>, plan: *Plan, req: *Request, reused: *bool, lost: *Lost) -> Result<Response, FetchError> {
+    local c = core.get()
+    local pool = c.pool
+    pool.maxIdle = c.config.maxIdle
+    pool.maxPerOrigin = c.config.maxPerOrigin > 0 ? c.config.maxPerOrigin : 1
+    pool.idleMs = c.config.keepMs
+    local key = plan.url.origin()
+    local origin = pool.origin(&key)
+    local h2 = plan.url.https && c.config.http2
+    local lease = pool.acquire(origin, h2, plan.deadline)?
+
+    local one: *H1Conn = nil
+    local shared: *H2Conn = nil
+    switch lease {
+        case Lease.H1(conn) {
+            one = conn
+            *reused = true
+        }
+        case Lease.H2(conn) {
+            shared = conn
+            *reused = true
+        }
+        case Lease.Dial {
+            local ms = budget(c.config.connectMs, plan.deadline, nowMs())
+            if ms < 0 {
+                pool.failed(origin)
+                return Result.Err(FetchError.TimedOut)
+            }
+            local dialed = openStream(c.ctx, &plan.url.host, plan.url.port, plan.url.https, h2, ms)
+            if dialed.isErr() {
+                pool.failed(origin)
+                local error = dialed.unwrapErr()
+                lost.error = error
+                return Result.Err(error)
+            }
+            local net = dialed.unwrap()
+            c.dialed++
+            if net.isH2() {
+                shared = new H2Conn(c.ctx, net)
+                pool.madeH2(origin, shared)
+            } else {
+                one = new H1Conn(net)
+                pool.madeH1(origin)
+            }
+        }
+    }
+
+    local wire = Wire.forUrl(Method.parse(&plan.method).unwrap(), &plan.url)
+    wire.headers = plan.headers.clone()
+    local nothing = String()
+    local noSource: Option<BodySource> = Option.None
+    local out = Outgoing {
+        head: &wire,
+        body: plan.bare ? &nothing : &req.body,
+        source: plan.bare ? &noSource : &req.source,
+        sourceLength: req.sourceLength,
+    }
+    local url = plan.url.toString()
+    local method = Method.parse(&plan.method).unwrap()
+
+    if one != nil {
+        one.net.idleMs = c.config.idleMs
+        one.net.deadline = plan.deadline
+        local got = one.send(out)
+        switch got {
+            case Result.Err(failure) {
+                *lost = failure
+                pool.discard(origin, one)
+                return Result.Err(lost.error)
+            }
+            case Result.Ok(head) {
+                local response = Response(core.clone(), &head, url)
+                response.stream.idleMs = c.config.idleMs
+                response.stream.deadline = plan.deadline
+                response.stream.onH1(pool, origin, one)
+                if plan.decode { response.decode(&method, &head)? }
+                return Result.Ok(response)
+            }
+        }
+    }
+    local id: u32 = 0
+    local got = shared.send(out, c.config.idleMs, plan.deadline, &id)
+    switch got {
+        case Result.Err(failure) {
+            *lost = failure
+            shared.finish(id, false)
+            origin.changed.notifyAll()
+            return Result.Err(lost.error)
+        }
+        case Result.Ok(head) {
+            local response = Response(core.clone(), &head, url)
+            response.stream.idleMs = c.config.idleMs
+            response.stream.deadline = plan.deadline
+            response.stream.onH2(pool, origin, shared, id)
+            if plan.decode { response.decode(&method, &head)? }
+            return Result.Ok(response)
+        }
+    }
+}

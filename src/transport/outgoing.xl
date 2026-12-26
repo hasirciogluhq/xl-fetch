@@ -1,0 +1,23 @@
+// What a connection is given to send, and what it says when no response came of it.
+from "std/str/string" import String
+from "std/collections/option" import Option
+from "github.com/hasirciogluhq/xl-http" import Request
+from "../request" import BodySource
+from "../error" import FetchError
+
+export const PIECE: usize = 65536           // bytes of a streamed body asked for at once
+
+/// One request on its way out. It borrows everything.
+export struct Outgoing {
+    head: *Request
+    body: *String
+    source: *Option<BodySource>
+    sourceLength: Option<u64>
+}
+
+/// Why an attempt brought no response head.
+export struct Lost {
+    error: FetchError
+    untouched: bool         // no byte of a response came: the request may go out again if it is safe to repeat
+    refused: bool           // the server says that it did nothing with it (HTTP/2): any request may go out again
+}

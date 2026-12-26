@@ -1,44 +1,58 @@
-// Why a request failed before its whole response was there. A response with a 4xx or 5xx status is not a failure.
-from "std" import String
-from "std/http" import HttpError
+// Why a request failed. A response with a 4xx or 5xx status is not a failure. The codes of the layers below are turned into
+// these here and nowhere else.
+from "std/str/string" import String
+from "std/testing/assert" import assert
 from "github.com/hasirciogluhq/xl-fiber/fiber" import ERR_TIMED_OUT, ERR_CANCELLED
-from "github.com/hasirciogluhq/xl-fiber/net" import ERR_NOT_FOUND, ERR_ADDRESS, ERR_TLS, ERR_CERT, ERR_TOO_LONG
+from "github.com/hasirciogluhq/xl-fiber/net" import ERR_NOT_FOUND, ERR_ADDRESS, ERR_TLS, ERR_CERT, ERR_TRUNCATED
+from "github.com/hasirciogluhq/xl-http" import HttpError
 
 export enum FetchError {
-    /// Not an `http://` or `https://` URL.
+    /// Not an `http://` or `https://` URL, or one with user info.
     Url
-    /// The method or a header field holds a character that would change the message.
+    /// The method or a header field holds a character that would change the message, or a streamed body failed.
     Request
     /// The host name has no address.
     Dns
     /// No connection to the server.
     Connect
-    /// The TLS handshake failed, or the certificate is not trusted.
+    /// The TLS handshake failed, or the certificate is not trusted or not for this host.
     Tls
-    /// The time of the request was over.
+    /// A time limit ran out.
     TimedOut
     /// The fiber was cancelled.
     Cancelled
     /// The connection ended or failed before the response was complete.
     Io
-    /// The response is not valid HTTP/1.1.
+    /// A TLS connection ended without its closing message: the body may have been cut off.
+    Truncated
+    /// The response is not valid HTTP.
     Protocol
     /// The head or the body of the response is over its limit.
     TooLarge
+    /// Too many redirects, or a `Location` that leads nowhere.
+    Redirect
+    /// A redirect from https to http, which `allowDowngrade` permits.
+    Downgrade
+    /// The body could not be decoded: bad gzip or deflate data, text that is not UTF-8 or bad JSON.
+    Decode
 }
 
 export fn describe(e: FetchError) -> String {
     switch e {
-        case FetchError.Url { return String("not an http:// or https:// URL") }
-        case FetchError.Request { return String("invalid method or header field") }
+        case FetchError.Url { return String("not an http:// or https:// URL, or one with user info") }
+        case FetchError.Request { return String("the request cannot be sent") }
         case FetchError.Dns { return String("the host name has no address") }
         case FetchError.Connect { return String("could not connect") }
         case FetchError.Tls { return String("TLS handshake or certificate check failed") }
         case FetchError.TimedOut { return String("timed out") }
         case FetchError.Cancelled { return String("cancelled") }
         case FetchError.Io { return String("the connection ended early") }
+        case FetchError.Truncated { return String("the TLS connection was cut off") }
         case FetchError.Protocol { return String("malformed response") }
         case FetchError.TooLarge { return String("the response is too large") }
+        case FetchError.Redirect { return String("too many redirects or an unusable Location") }
+        case FetchError.Downgrade { return String("a redirect from https to http is refused") }
+        case FetchError.Decode { return String("the body could not be decoded") }
     }
 }
 
@@ -58,7 +72,32 @@ export fn streamError(code: i32) -> FetchError {
     switch code {
         case ERR_TIMED_OUT { return FetchError.TimedOut }
         case ERR_CANCELLED { return FetchError.Cancelled }
-        case ERR_TOO_LONG { return FetchError.TooLarge }
+        case ERR_TRUNCATED { return FetchError.Truncated }
         default { return FetchError.Io }
     }
+}
+
+/// The failure behind an error of xl-http.
+export fn httpError(e: *HttpError) -> FetchError {
+    switch *e {
+        case HttpError.Io(code) { return streamError(code) }
+        case HttpError.Closed { return FetchError.Io }
+        case HttpError.TargetTooLong, HttpError.HeadTooLarge, HttpError.BodyTooLarge, HttpError.DecodedTooLarge {
+            return FetchError.TooLarge
+        }
+        case HttpError.Unwritable { return FetchError.Request }
+        case HttpError.BadContent { return FetchError.Decode }
+        case HttpError.Malformed, HttpError.UnsupportedCoding, HttpError.UnsupportedVersion, HttpError.Unusable,
+            HttpError.Url, HttpError.Protocol {
+            return FetchError.Protocol
+        }
+    }
+}
+
+@test fn theCodesOfTheLayersBelowKeepTheirMeaning() {
+    assert!(connectError(ERR_CERT) == FetchError.Tls && connectError(ERR_NOT_FOUND) == FetchError.Dns)
+    assert!(connectError(-111) == FetchError.Connect && streamError(ERR_TRUNCATED) == FetchError.Truncated)
+    local late = HttpError.Io(ERR_TIMED_OUT)
+    local large = HttpError.HeadTooLarge
+    assert!(httpError(&late) == FetchError.TimedOut && httpError(&large) == FetchError.TooLarge)
 }

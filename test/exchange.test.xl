@@ -1,0 +1,288 @@
+// What the client makes of an exchange: redirects, coded bodies, forms, streamed uploads and tries.
+from "std" import String, Vec, Result, Option, Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectEqStr, format
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
+from "github.com/hasirciogluhq/xl-http" import ContentEncoder, ContentCoding
+from "../src/index" import Client, Request, BodySource, Form, Multipart, Method, FetchError, describe
+from "fake" import Script, play, outcome
+
+define OK = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+define BUSY = "HTTP/1.1 503 Busy\r\nRetry-After: 0\r\nContent-Length: 4\r\n\r\nbusy"
+
+fn encoded(coding: ContentCoding, data: str) -> String {
+    local encoder = ContentEncoder(coding)
+    local out = String()
+    encoder.write(data, &out)
+    encoder.finish(&out)
+    return out
+}
+
+fn moved(status: str, to: *String) -> String {
+    return format("HTTP/1.1 {}\r\nLocation: {}\r\nContent-Length: 5\r\n\r\nmoved", status, to)
+}
+
+fn answer(head: str, body: str) -> String {
+    local out = format("HTTP/1.1 200 OK\r\n{}Content-Length: {}\r\n\r\n", head, body.len)
+    out.append(body)
+    return out
+}
+
+fn redirects(t: *T) {
+    local ctx = FiberContext()
+    local s = Script(&ctx)
+    local next = String("/next?a=1")
+    local last = String("last")
+    s.answers.push(moved("302 Found", &next))
+    s.answers.push(moved("307 Temporary Redirect", &last))
+    s.add(OK)
+    s.add("HTTP/1.1 303 See Other\r\nLocation: /seen\r\nContent-Length: 0\r\n\r\n")
+    s.add(OK)
+    play(&ctx, &s, || {
+        local client = Client(&ctx)
+        local first = client.post(s.url("/start").asStr(), "data", "text/plain").unwrap()
+        expectTrue(t, first.url.endsWith("/last"))
+        expectEqStr(t, first.text().unwrap().asStr(), "ok")
+        local put = Request(Method.Put, s.url("/put").asStr())
+        put.body = String("payload")
+        expectEqStr(t, outcome(client.send(&put)).asStr(), "ok")
+        expectEq(t, client.dialed() as i64, 1)
+    })
+    expectTrue(t, s.heads.get(0).startsWith("POST /start HTTP/1.1\n"))
+    expectTrue(t, s.heads.get(1).startsWith("GET /next?a=1 HTTP/1.1\n"))
+    expectTrue(t, !s.heads.get(1).contains("Content-Type"))
+    expectTrue(t, s.heads.get(2).startsWith("GET /last HTTP/1.1\n"))
+    expectEqStr(t, s.bodies.get(2).asStr(), "")
+    expectTrue(t, s.heads.get(4).startsWith("GET /seen HTTP/1.1\n"))
+}
+
+/// 307 sends the same method and body again; credentials stay with their origin.
+fn redirectToAnotherOrigin(t: *T) {
+    local ctx = FiberContext()
+    local first = Script(&ctx)
+    local second = Script(&ctx)
+    local away = second.url("/there")
+    first.answers.push(moved("307 Temporary Redirect", &away))
+    second.add(OK)
+    ctx.spawn(|| { second.serve() })
+    play(&ctx, &first, || {
+        local client = Client(&ctx)
+        local req = Request(Method.Post, first.url("/").asStr())
+        req.body = String("kept")
+        req.bearerAuth("secret")
+        req.header("Cookie", "session=1")
+        req.header("Proxy-Authorization", "Basic eA==")
+        req.header("X-Trace", "1")
+        req.header("Host", "evil.test")
+        expectEqStr(t, outcome(client.send(&req)).asStr(), "ok")
+        second.listener.close()
+    })
+    expectTrue(t, first.heads.get(0).contains("Authorization: Bearer secret"))
+    expectTrue(t, !first.heads.get(0).contains("evil.test"))
+    local head = second.heads.get(0)
+    expectTrue(t, head.startsWith("POST /there "))
+    expectTrue(t, !head.contains("secret"))
+    expectTrue(t, !head.contains("Cookie"))
+    expectTrue(t, !head.contains("Proxy-Authorization"))
+    expectTrue(t, head.contains("X-Trace: 1"))
+    expectEqStr(t, second.bodies.get(0).asStr(), "kept")
+}
+
+fn redirectLimits(t: *T) {
+    local ctx = FiberContext()
+    local s = Script(&ctx)
+    local round = String("/round")
+    for i in 0..3 { s.answers.push(moved("302 Found", &round)) }
+    s.answers.push(moved("302 Found", &round))
+    s.add("HTTP/1.1 302 Found\r\nLocation: /a\r\nLocation: /b\r\nContent-Length: 0\r\n\r\n")
+    local ftp = String("ftp://a/")
+    s.answers.push(moved("302 Found", &ftp))
+    s.add("HTTP/1.1 302 Found\r\nContent-Length: 0\r\n\r\n")
+    play(&ctx, &s, || {
+        local client = Client(&ctx)
+        client.config().maxRedirects = 2
+        expectEqStr(t, outcome(client.get(&s.url("/"))).asStr(), "too many redirects or an unusable Location")
+        client.config().maxRedirects = 0
+        expectEq(t, client.get(&s.url("/")).unwrap().status as i64, 302)
+        client.config().maxRedirects = 10
+        expectEqStr(t, outcome(client.get(&s.url("/"))).asStr(), "too many redirects or an unusable Location")
+        expectEqStr(t, outcome(client.get(&s.url("/"))).asStr(), "too many redirects or an unusable Location")
+        // no Location: the response is the caller's
+        expectEq(t, client.get(&s.url("/")).unwrap().status as i64, 302)
+    })
+}
+
+fn coded(t: *T) {
+    local ctx = FiberContext()
+    local s = Script(&ctx)
+    local plain = String()
+    for i in 0..3000 { plain.append("compressible ") }
+    local zipped = encoded(ContentCoding.Gzip, plain.asStr())
+    local deflated = encoded(ContentCoding.Deflate, plain.asStr())
+    local big = String(8000000 as usize, b'a')
+    local bomb = encoded(ContentCoding.Gzip, big.asStr())
+    s.answers.push(answer("Content-Encoding: gzip\r\n", zipped.asStr()))
+    s.answers.push(answer("Content-Encoding: deflate\r\n", deflated.asStr()))
+    s.answers.push(answer("Content-Encoding: gzip\r\n", zipped.asStr()))
+    s.answers.push(answer("Content-Encoding: gzip\r\n", zipped.asStr()))
+    s.answers.push(answer("Content-Encoding: gzip\r\n", bomb.asStr()))
+    s.answers.push(answer("Content-Encoding: gzip\r\n", zipped.asStr()[0..zipped.length() - 6]))
+    s.answers.push(answer("Content-Encoding: gzip\r\n", "not gzip at all"))
+    s.answers.push(answer("Content-Encoding: br\r\n", "raw"))
+    s.add("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 100\r\n\r\n")
+    play(&ctx, &s, || {
+        local client = Client(&ctx)
+        local first = client.get(&s.url("/")).unwrap()
+        expectEqStr(t, first.header("Content-Encoding").asStr(), "")
+        expectTrue(t, first.text().unwrap().equals(&plain))
+        local second = client.get(&s.url("/")).unwrap()
+        local out = String()
+        while second.read(&out, 1000).unwrap() > 0 { }
+        expectTrue(t, out.equals(&plain))
+        // a caller that asked for a coding gets the bytes as they are
+        local req = Request(Method.Get, s.url("/").asStr())
+        req.header("Accept-Encoding", "gzip")
+        expectTrue(t, client.send(&req).unwrap().bytes().unwrap().equals(&zipped))
+        client.config().decompress = false
+        expectTrue(t, client.get(&s.url("/")).unwrap().bytes().unwrap().equals(&zipped))
+        client.config().decompress = true
+        client.config().maxBody = 100000
+        expectEqStr(t, outcome(client.get(&s.url("/"))).asStr(), "the response is too large")
+        expectEqStr(t, outcome(client.get(&s.url("/"))).asStr(), "the body could not be decoded")
+        expectEqStr(t, outcome(client.get(&s.url("/"))).asStr(), "the body could not be decoded")
+        expectEqStr(t, outcome(client.get(&s.url("/"))).asStr(), "raw")
+        expectEq(t, client.head(s.url("/").asStr()).unwrap().bytes().unwrap().length() as i64, 0)
+    })
+    expectTrue(t, !s.heads.get(3).contains("Accept-Encoding"))
+}
+
+fn readers(t: *T) {
+    local ctx = FiberContext()
+    local s = Script(&ctx)
+    s.answers.push(answer("", "{\"a\":[1,true]}"))
+    s.answers.push(answer("", "{\"a\":"))
+    s.answers.push(answer("", "\xff\xfe"))
+    play(&ctx, &s, || {
+        local client = Client(&ctx)
+        expectEqStr(t, client.get(&s.url("/")).unwrap().json().unwrap().asStr(), "{\"a\":[1,true]}")
+        expectEqStr(t, describe(client.get(&s.url("/")).unwrap().json().unwrapErr()).asStr(), "the body could not be decoded")
+        expectEqStr(t, describe(client.get(&s.url("/")).unwrap().text().unwrapErr()).asStr(), "the body could not be decoded")
+    })
+}
+
+class Pieces {
+    left: i32
+    fails: bool
+    fn init(self, left: i32, fails: bool) {
+        self.left = left
+        self.fails = fails
+    }
+}
+
+impl BodySource for Pieces {
+    fn next(self, into: *String, max: usize) -> Result<usize, i32> {
+        if self.left == 0 { return self.fails ? Result.Err(1) : Result.Ok(0) }
+        self.left--
+        into.append("piece;")
+        return Result.Ok(6)
+    }
+}
+
+fn bodies(t: *T) {
+    local ctx = FiberContext()
+    local s = Script(&ctx)
+    for i in 0..5 { s.add(OK) }
+    local whole = Pieces(3, false)
+    local known = Pieces(2, false)
+    local broken = Pieces(1, true)
+    play(&ctx, &s, || {
+        local client = Client(&ctx)
+        local form = Form()
+        form.add("a b", "1&2")
+        expectEqStr(t, outcome(client.postForm(s.url("/form").asStr(), &form)).asStr(), "ok")
+        expectEqStr(t, outcome(client.postJson(s.url("/json").asStr(), "{}")).asStr(), "ok")
+        local parts = Multipart()
+        parts.add("title", "x")
+        parts.file("data", "a\".txt", "text/plain", "content")
+        local upload = Request(Method.Post, s.url("/up").asStr())
+        upload.multipart(&parts)
+        expectEqStr(t, outcome(client.send(&upload)).asStr(), "ok")
+        local chunked = Request(Method.Put, s.url("/stream").asStr())
+        chunked.stream(whole, Option.None)
+        expectEqStr(t, outcome(client.send(&chunked)).asStr(), "ok")
+        local sized = Request(Method.Put, s.url("/sized").asStr())
+        sized.stream(known, Option.Some(12 as u64))
+        sized.query("q", "a b")
+        expectEqStr(t, outcome(client.send(&sized)).asStr(), "ok")
+        local failing = Request(Method.Put, s.url("/broken").asStr())
+        failing.stream(broken, Option.None)
+        expectTrue(t, client.send(&failing).isErr())
+        expectEq(t, client.idleCount() as i64, 0)
+    })
+    expectEqStr(t, s.bodies.get(0).asStr(), "a%20b=1%262")
+    expectTrue(t, s.heads.get(0).contains("Content-Type: application/x-www-form-urlencoded"))
+    expectEqStr(t, s.bodies.get(1).asStr(), "{}")
+    expectTrue(t, s.heads.get(1).contains("Content-Type: application/json"))
+    expectTrue(t, s.bodies.get(2).contains("name=\"data\"; filename=\"a%22.txt\""))
+    expectTrue(t, s.heads.get(2).contains("Content-Type: multipart/form-data; boundary="))
+    expectEqStr(t, s.bodies.get(3).asStr(), "piece;piece;piece;")
+    expectTrue(t, s.heads.get(3).contains("Transfer-Encoding: chunked"))
+    expectEqStr(t, s.bodies.get(4).asStr(), "piece;piece;")
+    expectTrue(t, s.heads.get(4).startsWith("PUT /sized?q=a%20b "))
+}
+
+/// A field with a line break never reaches the wire.
+fn injection(t: *T) {
+    local ctx = FiberContext()
+    local s = Script(&ctx)
+    play(&ctx, &s, || {
+        local client = Client(&ctx)
+        for bad in ["a\r\nX-Evil: 1", "a\nb", "a\x00b"] {
+            local req = Request(Method.Get, s.url("/").asStr())
+            req.header("X-A", *bad)
+            expectTrue(t, client.send(&req).isErr())
+        }
+        local named = Request(Method.Get, s.url("/").asStr())
+        named.header("X A: 1\r\nX", "v")
+        expectTrue(t, client.send(&named).isErr())
+        expectTrue(t, client.send(&Request(Method.Other(String("GET / HTTP/1.1\r\n")), s.url("/").asStr())).isErr())
+        for url in ["http://127.0.0.1/a b", "http://127.0.0.1/\r\nX: y", "http://a.test\\@127.0.0.1/", "http://u:p@127.0.0.1/"] {
+            expectEqStr(t, describe(client.get(*url).unwrapErr()).asStr(), "not an http:// or https:// URL, or one with user info")
+        }
+    })
+    expectEq(t, s.heads.length() as i64, 0)
+}
+
+fn retries(t: *T) {
+    local ctx = FiberContext()
+    local s = Script(&ctx)
+    s.add(BUSY)
+    s.add(OK)
+    s.add(BUSY)     // a POST is not sent again
+    s.add("")       // a new connection that gets no answer
+    s.add(OK)
+    for i in 0..3 { s.add(BUSY) }
+    play(&ctx, &s, || {
+        local client = Client(&ctx)
+        client.config().retries = 2
+        client.config().maxRetryWaitMs = 20
+        expectEqStr(t, outcome(client.get(&s.url("/"))).asStr(), "ok")
+        expectEqStr(t, outcome(client.post(s.url("/").asStr(), "", "text/plain")).asStr(), "busy")
+        client.closeIdle()
+        expectEqStr(t, outcome(client.get(&s.url("/"))).asStr(), "ok")
+        expectEq(t, client.get(&s.url("/")).unwrap().status as i64, 503)
+    })
+    expectEq(t, s.heads.length() as i64, 8)
+}
+
+@entry fn main() -> i32 {
+    local s = Suite { }
+    suiteInit(&s)
+    test(&s, "follows redirects and changes the method as Fetch does", redirects)
+    test(&s, "keeps credentials with their origin", redirectToAnotherOrigin)
+    test(&s, "bounds redirects", redirectLimits)
+    test(&s, "decodes gzip and deflate within a limit", coded)
+    test(&s, "reads text and JSON", readers)
+    test(&s, "sends forms, multipart and streamed bodies", bodies)
+    test(&s, "sends nothing that could split a request", injection)
+    test(&s, "tries again only what may be repeated", retries)
+    return suiteRun(&s)
+}

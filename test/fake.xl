@@ -1,0 +1,110 @@
+// A server that plays a script: each accepted connection reads whole requests and answers with fixed bytes.
+from "std" import String, Vec, Result, Option, format
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
+from "github.com/hasirciogluhq/xl-fiber/net" import TcpStream, TcpListener, listenTcp
+from "../src/index" import Response, FetchError, describe
+
+/// What a server did, and what it answers. One entry of `answers` for each request, in the order they come in; "" closes
+/// the connection without an answer. An answer that ends with "<close>" is followed by the end of the connection.
+export class Script {
+    ctx: *FiberContext
+    listener: TcpListener
+    answers: Vec<String>
+    heads: Vec<String>
+    bodies: Vec<String>
+    connections: u64
+
+    fn init(self, ctx: *FiberContext) {
+        self.ctx = ctx
+        self.listener = listenTcp(ctx, String("127.0.0.1"), 0).unwrap()
+        self.connections = 0
+    }
+
+    fn url(self, target: str) -> String { return format("http://127.0.0.1:{}{}", self.listener.port(), target) }
+
+    fn add(self, answer: str) { self.answers.push(String(answer)) }
+
+    fn serve(self) {
+        while true {
+            local got = self.listener.accept()
+            if got.isErr() { return }
+            self.connections++
+            local conn = new TcpStream(self.ctx, -1)
+            *conn = got.unwrap()
+            local me = self
+            self.ctx.spawn(move || {
+                while me.answer(conn) { }
+                delete conn
+            })
+        }
+    }
+
+    fn answer(self, c: *TcpStream) -> bool {
+        local head = String()
+        local size: usize = 0
+        local chunked = false
+        while true {
+            local got = c.readLine(10000)
+            if got.isErr() { return false }
+            local line = got.unwrap()
+            if line.isNone() { return false }
+            local text = line.unwrap()
+            if text.length() == 0 { break }
+            if text.startsWith("Content-Length: ") {
+                for b in text.asStr()[16..text.length()] { size = size * 10 + (b - b'0') as usize }
+            }
+            if text.equals("Transfer-Encoding: chunked") { chunked = true }
+            head.append(&text)
+            head.append("\n")
+        }
+        local body = String()
+        if chunked {
+            while true {
+                local line = c.readLine(100).unwrap().unwrap()
+                local n: usize = 0
+                for b in line.asStr() { n = n * 16 + hexDigit(b) }
+                if n == 0 { break }
+                if c.readExact(&body, n).isErr() { return false }
+                c.readLine(10)
+            }
+            c.readLine(10)
+        } else if c.readExact(&body, size).isErr() {
+            return false
+        }
+        self.heads.push(head)
+        self.bodies.push(body)
+        local at = self.heads.length() - 1
+        if at >= self.answers.length() || self.answers.get(at).length() == 0 { return false }
+        local text = self.answers.get(at).clone()
+        local closes = text.endsWith("<close>")
+        if closes { text = text.slice(0, text.length() - 7) }
+        return c.write(&text).isOk() && !closes
+    }
+}
+
+fn hexDigit(b: u8) -> usize {
+    if b >= b'0' && b <= b'9' { return (b - b'0') as usize }
+    return ((b | 32) - b'a') as usize + 10
+}
+
+/// Runs `body` on a fiber while `server` serves, then ends both.
+export fn play<F>(ctx: *FiberContext, server: *Script, body: F) {
+    ctx.spawn(|| { server.serve() })
+    ctx.spawn(|| {
+        body()
+        server.listener.close()
+    })
+    ctx.run()
+}
+
+/// The body of the response, or the text of the failure.
+export fn outcome(r: Result<Response, FetchError>) -> String {
+    switch r {
+        case Result.Ok(response) {
+            local body = response.bytes()
+            if body.isErr() { return describe(body.unwrapErr()) }
+            return body.unwrap()
+        }
+        case Result.Err(e) { return describe(e) }
+    }
+}
