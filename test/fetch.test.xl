@@ -187,6 +187,7 @@ fn failures(t: *T) {
             "malformed response", "timed out"]
         for text in want { expectEqStr(t, outcome(client.get(&s.url("/"))).asStr(), *text) }
         expectEqStr(t, outcome(client.get(&String("ftp://a/"))).asStr(), "not an http:// or https:// URL")
+        client.timeoutMs = 10000            // Windows tries a refused connection again for about 2 s
         expectEqStr(t, outcome(client.get(&String("http://127.0.0.1:1/"))).asStr(), "could not connect")
         expectEq(t, client.idle.length() as i64, 0)
     })
