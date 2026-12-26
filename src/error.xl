@@ -1,0 +1,64 @@
+// Why a request failed before its whole response was there. A response with a 4xx or 5xx status is not a failure.
+from "std" import String
+from "std/http" import HttpError
+from "github.com/hasirciogluhq/xl-fiber/fiber" import ERR_TIMED_OUT, ERR_CANCELLED
+from "github.com/hasirciogluhq/xl-fiber/net" import ERR_NOT_FOUND, ERR_ADDRESS, ERR_TLS, ERR_CERT, ERR_TOO_LONG
+
+export enum FetchError {
+    /// Not an `http://` or `https://` URL.
+    Url
+    /// The method or a header field holds a character that would change the message.
+    Request
+    /// The host name has no address.
+    Dns
+    /// No connection to the server.
+    Connect
+    /// The TLS handshake failed, or the certificate is not trusted.
+    Tls
+    /// The time of the request was over.
+    TimedOut
+    /// The fiber was cancelled.
+    Cancelled
+    /// The connection ended or failed before the response was complete.
+    Io
+    /// The response is not valid HTTP/1.1.
+    Protocol
+    /// The head or the body of the response is over its limit.
+    TooLarge
+}
+
+export fn describe(e: FetchError) -> String {
+    switch e {
+        case FetchError.Url { return String("not an http:// or https:// URL") }
+        case FetchError.Request { return String("invalid method or header field") }
+        case FetchError.Dns { return String("the host name has no address") }
+        case FetchError.Connect { return String("could not connect") }
+        case FetchError.Tls { return String("TLS handshake or certificate check failed") }
+        case FetchError.TimedOut { return String("timed out") }
+        case FetchError.Cancelled { return String("cancelled") }
+        case FetchError.Io { return String("the connection ended early") }
+        case FetchError.Protocol { return String("malformed response") }
+        case FetchError.TooLarge { return String("the response is too large") }
+    }
+}
+
+/// The failure behind a code of xl-fiber that came up while connecting.
+export fn connectError(code: i32) -> FetchError {
+    switch code {
+        case ERR_NOT_FOUND, ERR_ADDRESS { return FetchError.Dns }
+        case ERR_TLS, ERR_CERT { return FetchError.Tls }
+        case ERR_TIMED_OUT { return FetchError.TimedOut }
+        case ERR_CANCELLED { return FetchError.Cancelled }
+        default { return FetchError.Connect }
+    }
+}
+
+/// The failure behind a code of xl-fiber that came up while sending or receiving.
+export fn streamError(code: i32) -> FetchError {
+    switch code {
+        case ERR_TIMED_OUT { return FetchError.TimedOut }
+        case ERR_CANCELLED { return FetchError.Cancelled }
+        case ERR_TOO_LONG { return FetchError.TooLarge }
+        default { return FetchError.Io }
+    }
+}

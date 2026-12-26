@@ -1,0 +1,27 @@
+// Fetches the URLs of the command line at the same time: xl run examples/get.xl -- https://example.com/ https://example.org/
+from "std" import println, String, Option
+from "std/os" import args
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
+from "../src/index" import Client, describe
+
+@entry fn main(argc: i32, argv: **u8) -> i32 {
+    local urls = args.fromArgv(argc, argv)
+    local ctx = FiberContext()
+    local client = Client(&ctx)
+    client.timeoutMs = 10000
+    for url, i in urls {
+        if i == 0 { continue }                      // the program itself
+        local (c, u) = (&client, url)
+        ctx.spawn(move || {
+            local r = c.get(u)
+            if r.isErr() {
+                println("{}: {}", u, describe(r.unwrapErr()))
+                return
+            }
+            local page = r.unwrap()
+            println("{}: {} {}, {} bytes", u, page.status, &page.reason, page.body.length())
+        })
+    }
+    ctx.run()
+    return 0
+}

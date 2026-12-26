@@ -1,0 +1,65 @@
+// https against a TLS server on the loopback interface, with a certificate that openssl makes for this run.
+from "std" import String, format, Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectEqStr
+from "std/io/files" import removeAll
+from "std/os/process" import id, Command
+from "std/tls/truststore" import trustSetBundle
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
+from "github.com/hasirciogluhq/xl-fiber/net" import TlsListener, listenTls
+from "../src/index" import Client, describe
+
+/// Relative, because the /tmp of Git Bash is another directory than that of a Windows program.
+fn directory() -> String { return format("tls-test-{}", id()) }
+
+fn makeCert() -> bool {
+    local c = Command(String("sh"))
+    c.arg(String("-c"))
+    c.arg(String("mkdir -p \"$1\" && MSYS_NO_PATHCONV=1 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj /CN=localhost -addext subjectAltName=DNS:localhost -keyout \"$1/key.pem\" -out \"$1/cert.pem\" >/dev/null 2>&1"))
+    c.arg(String("sh"))
+    c.arg(directory())
+    return c.start().isNone() && c.wait().success
+}
+
+/// Accepts one connection and answers `requests` requests on it. False when the handshake failed.
+fn answer(l: *TlsListener, requests: i32) -> bool {
+    local got = l.accept()
+    if got.isErr() { return false }
+    local c = got.unwrap()
+    for i in 0..requests {
+        while true {
+            local line = c.readLine(1000).unwrap()
+            if line.isNone() { return true }
+            if line.unwrap().length() == 0 { break }
+        }
+        c.write(format("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n{}", i)).unwrap()
+    }
+    return true
+}
+
+fn https(t: *T) {
+    local ctx = FiberContext()
+    local l = listenTls(&ctx, String("127.0.0.1"), 0, format("{}/cert.pem", &directory()), format("{}/key.pem", &directory())).unwrap()
+    ctx.spawn(|| {
+        expectTrue(t, !answer(&l, 0))
+        expectTrue(t, answer(&l, 2))
+    })
+    ctx.spawn(|| {
+        local client = Client(&ctx)
+        local url = format("https://localhost:{}/", l.port())
+        expectEqStr(t, describe(client.get(&url).unwrapErr()).asStr(), "TLS handshake or certificate check failed")
+        trustSetBundle(format("{}/cert.pem", &directory()).cstr())
+        expectEqStr(t, client.get(&url).unwrap().body.asStr(), "0")
+        expectEqStr(t, client.get(&url).unwrap().body.asStr(), "1")
+        expectEq(t, client.dialed as i64, 1)
+    })
+    ctx.runFor(5000)
+    expectEq(t, ctx.pending() as i64, 0)
+}
+
+@entry fn main() -> i32 {
+    if !makeCert() { return 1 }
+    defer removeAll(&directory())
+    local s = Suite { }
+    suiteInit(&s)
+    test(&s, "checks the certificate and keeps the connection", https)
+    return suiteRun(&s)
+}

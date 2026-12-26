@@ -1,0 +1,4 @@
+// xl-fetch: an HTTP/1.1 client for the fibers of xl-fiber. Request, Response and Headers are the ones of std/http.
+export { Request, Response, Headers } from "std/http"
+export { FetchError, describe } from "error"
+export { Client } from "client"
