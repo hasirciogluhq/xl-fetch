@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.2.0](https://github.com/hasirciogluhq/xl-fetch/compare/v0.1.0...v0.2.0) (2026-12-26)
+
+
+### ⚠ BREAKING CHANGES
+
+* Request and Response are types of this package, settings moved to client.config(), redirects are followed and there is no total timeout by default.
+
+### Features
+
+* rebuild on xl-http and xl-fiber with HTTP/2, redirects, decoding and streamed bodies ([5a76ee3](https://github.com/hasirciogluhq/xl-fetch/commit/5a76ee36826aad9f089b90bec2ed89f0fcafc6f1))
+
+
+### Bug Fixes
+
+* move to xl-fiber v0.7.0 and test a streamed upload over HTTP/2 ([0c1121f](https://github.com/hasirciogluhq/xl-fetch/commit/0c1121f6bbfaef0daada83a418dde4ccb0212d8d))
+* refuse percent escapes in host names, document the security rules and test them ([a7f6992](https://github.com/hasirciogluhq/xl-fetch/commit/a7f6992c9f24f03280a68ed32c000ba1825307cb))
+
 ## 0.1.0 (2026-12-26)
 
 
