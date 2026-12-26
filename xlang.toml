@@ -1,0 +1,7 @@
+[package]
+name = "xl-fetch"
+description = "An HTTP/1.1 client for xl-fiber that keeps its connections open"
+root = "src"
+
+[dependencies]
+"github.com/hasirciogluhq/xl-fiber" = "v0.3.0"

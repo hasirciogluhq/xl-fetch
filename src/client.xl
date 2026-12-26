@@ -1,0 +1,174 @@
+// The client: which connection a request goes out on, how long it may take and when it is sent a second time.
+from "std" import String, Vec, Option, Result, Url, parseUrl, Request, Response, assert
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext, nowMs
+from "error" import FetchError
+from "connection" import Connection, dial
+from "message" import requestHead, readHead, readBody, keepsOpen
+
+define SMALL_BODY = 16384       // up to this size the body goes out in one write with the head
+
+/// A connection between two requests.
+class Idle {
+    origin: String
+    conn: *Connection
+    since: i64
+
+    fn init(self, origin: String, conn: *Connection, since: i64) {
+        self.origin = origin
+        self.conn = conn
+        self.since = since
+    }
+
+    fn drop(self) { if self.conn != nil { delete self.conn } }
+}
+
+/// An HTTP/1.1 client for the fibers of one `FiberContext`, which must outlive it. Any number of fibers may send at once; each request
+/// has a connection of its own, and a connection that is still good afterwards waits for the next request to that server.
+export class Client {
+    ctx: *FiberContext
+    timeoutMs: i64          // for a whole request, from the connection to the end of the body
+    maxBody: usize          // the largest response body
+    maxIdle: usize          // connections kept for one server
+    idleMs: i64             // how long a connection is kept without a request
+    userAgent: String
+    idle: Vec<Idle>         // the longest unused first
+    dialed: u64             // connections made so far
+
+    fn init(self, ctx: *FiberContext) {
+        self.ctx = ctx
+        self.timeoutMs = 30000
+        self.maxBody = 67108864
+        self.maxIdle = 16
+        self.idleMs = 15000             // shorter than what servers usually grant, so that they are rarely the first to close
+        self.userAgent = String("xl-fetch")
+        self.dialed = 0
+    }
+
+    fn get(self, url: *String) -> Result<Response, FetchError> { return self.send(&Request("GET", url)) }
+
+    /// Sends `req` from the running fiber and returns the whole response, whatever its status. Redirects are not followed.
+    ///
+    /// An idle connection can end in the moment it is used. A request that may be repeated is then sent once more on a new one, if
+    /// nothing of a response had come: see `isRepeatable`.
+    fn send(self, req: *Request) -> Result<Response, FetchError> {
+        local answer: Result<Response, FetchError> = Result.Err(FetchError.TimedOut)
+        self.ctx.timeout(self.timeoutMs, || { answer = self.attempt(req) })
+        return answer
+    }
+
+    fn attempt(self, req: *Request) -> Result<Response, FetchError> {
+        local parsed = parseUrl(&req.url)
+        if parsed.isErr() { return Result.Err(FetchError.Url) }
+        local url = parsed.unwrap()
+        local head = requestHead(&url, req, &self.userAgent)?
+        local origin = url.origin()
+        local kept = self.take(&origin)
+        if kept != nil {
+            local started = false
+            local r = self.exchange(kept, &origin, req, &head, &started)
+            if r.isOk() || started || !isRepeatable(req) || !isLoss(&r) { return r }
+        }
+        local fresh = dial(self.ctx, &url)?
+        self.dialed++
+        local conn = new Connection(self.ctx)
+        *conn = fresh
+        local started = false
+        return self.exchange(conn, &origin, req, &head, &started)
+    }
+
+    /// Sends one request on `conn`, which it owns: kept for the next request or closed. `started` tells whether a response began.
+    fn exchange(self, conn: *Connection, origin: *String, req: *Request, head: *String, started: *bool) -> Result<Response, FetchError> {
+        local out = Response()
+        local r = talk(conn, req, head, self.maxBody, &out, started)
+        if r.isErr() {
+            delete conn
+            return Result.Err(r.unwrapErr())
+        }
+        if r.unwrap() && conn.buffered() == 0 { self.keep(origin, conn) } else { delete conn }
+        out.url = req.url.clone()
+        return Result.Ok(out)
+    }
+
+    /// The most recently used connection to `origin` that is still open, out of the list; nil when there is none.
+    fn take(self, origin: *String) -> *Connection {
+        self.prune()
+        while true {
+            local at = self.idle.length()
+            while at > 0 && !self.idle.get(at - 1).origin.equals(origin) { at-- }
+            if at == 0 { return nil }
+            local entry = self.idle.remove(at - 1)
+            local conn = entry.conn
+            entry.conn = nil
+            if conn.isIdle() { return conn }
+            delete conn
+        }
+    }
+
+    fn keep(self, origin: *String, conn: *Connection) {
+        self.idle.push(Idle(origin.clone(), conn, nowMs()))
+        local (count, oldest) = (0 as usize, 0 as usize)
+        for e, i in self.idle {
+            if !e.origin.equals(origin) { continue }
+            if count == 0 { oldest = i }
+            count++
+        }
+        if count > self.maxIdle { self.idle.remove(oldest) }
+    }
+
+    /// Closes the connections that waited longer than `idleMs`. Every request does it; a program that stops sending may call it.
+    fn prune(self) {
+        local limit = nowMs() - self.idleMs
+        while self.idle.length() > 0 && self.idle.get(0).since < limit { self.idle.remove(0) }
+    }
+
+    /// Closes all idle connections.
+    fn closeIdle(self) { self.idle.clear() }
+}
+
+/// Writes the request and reads the response into `out`. Whether the connection can be used again.
+fn talk(c: *Connection, req: *Request, head: *String, maxBody: usize, out: *Response, started: *bool) -> Result<bool, FetchError> {
+    local sent = write(c, req, head)
+    // A server may refuse a large body before it has all of it. Its answer says more than the failed write.
+    if sent.isErr() && !isLoss(&sent) { return Result.Err(sent.unwrapErr()) }
+    local minor = readHead(c, out)?
+    *started = true
+    readBody(c, &req.method, maxBody, out)?
+    return Result.Ok(sent.isOk() && keepsOpen(minor, &req.method, out))
+}
+
+fn write(c: *Connection, req: *Request, head: *String) -> Result<bool, FetchError> {
+    if req.body.length() > SMALL_BODY {
+        c.write(head)?
+        c.write(&req.body)?
+        return Result.Ok(true)
+    }
+    local all = head.clone()
+    all.append(&req.body)
+    c.write(&all)?
+    return Result.Ok(true)
+}
+
+/// Whether the connection ended before what was asked of it.
+fn isLoss<V>(r: *Result<V, FetchError>) -> bool {
+    switch *r {
+        case Result.Ok(v) { return false }
+        case Result.Err(e) { return e == FetchError.Io }
+    }
+}
+
+/// Whether sending `req` twice does the same as sending it once (RFC 9110 section 9.2.2). A conditional write does not: when the first
+/// one was done and only its answer was lost, the second one is refused, and the caller would take its own write for that of another.
+fn isRepeatable(req: *Request) -> bool {
+    if req.method.equals("GET") || req.method.equals("HEAD") || req.method.equals("OPTIONS") { return true }
+    if !req.method.equals("PUT") && !req.method.equals("DELETE") { return false }
+    return !req.headers.has("If-Match") && !req.headers.has("If-None-Match")
+}
+
+@test fn aConditionalWriteIsNotRepeated() {
+    local put = Request("PUT", &String("http://a/"))
+    assert!(isRepeatable(&put))
+    put.headers.add("If-None-Match", "*")
+    assert!(!isRepeatable(&put))
+    assert!(!isRepeatable(&Request("POST", &String("http://a/"))))
+    assert!(isRepeatable(&Request("GET", &String("http://a/"))))
+}

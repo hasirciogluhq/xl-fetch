@@ -1,0 +1,273 @@
+// The client against a server that plays a script: each accepted connection reads whole requests and answers with fixed bytes.
+from "std" import String, Vec, Result, Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectFalse, expectEqStr, format
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext, Task
+from "github.com/hasirciogluhq/xl-fiber/net" import TcpStream, TcpListener, listenTcp
+from "../src/index" import Client, Request, Response, FetchError, describe
+
+/// What a server did, and what it answers. One entry of `answers` for each request, in the order they come in; "" closes the
+/// connection without an answer. An answer that ends with "<close>" is followed by the end of the connection.
+class Script {
+    ctx: *FiberContext
+    listener: TcpListener
+    answers: Vec<String>
+    heads: Vec<String>
+    bodies: Vec<String>
+    connections: u64
+
+    fn init(self, ctx: *FiberContext) {
+        self.ctx = ctx
+        self.listener = listenTcp(ctx, String("127.0.0.1"), 0).unwrap()
+        self.connections = 0
+    }
+
+    fn url(self, target: str) -> String { return format("http://127.0.0.1:{}{}", self.listener.port(), target) }
+
+    fn add(self, answer: str) { self.answers.push(String(answer)) }
+
+    fn serve(self) {
+        while true {
+            local got = self.listener.accept()
+            if got.isErr() { return }
+            self.connections++
+            local conn = new TcpStream(self.ctx, -1)
+            *conn = got.unwrap()
+            local me = self
+            self.ctx.spawn(move || {
+                while me.answer(conn) { }
+                delete conn
+            })
+        }
+    }
+
+    fn answer(self, c: *TcpStream) -> bool {
+        local head = String()
+        local size: usize = 0
+        while true {
+            local got = c.readLine(10000)
+            if got.isErr() { return false }
+            local line = got.unwrap()
+            if line.isNone() { return false }
+            local text = line.unwrap()
+            if text.length() == 0 { break }
+            if text.startsWith("Content-Length: ") {
+                for b in text.asStr()[16..text.length()] { size = size * 10 + (b - b'0') as usize }
+            }
+            head.append(&text)
+            head.append("\n")
+        }
+        local body = String()
+        if c.readExact(&body, size).isErr() { return false }
+        self.heads.push(head)
+        self.bodies.push(body)
+        local at = self.heads.length() - 1
+        if at >= self.answers.length() || self.answers.get(at).length() == 0 { return false }
+        local text = self.answers.get(at).clone()
+        local closes = text.endsWith("<close>")
+        if closes { text = text.slice(0, text.length() - 7) }
+        return c.write(&text).isOk() && !closes
+    }
+}
+
+/// Runs `body` on a fiber while `server` serves, then ends both.
+fn play<F>(ctx: *FiberContext, server: *Script, body: F) {
+    ctx.spawn(|| { server.serve() })
+    ctx.spawn(|| {
+        body()
+        server.listener.close()
+    })
+    ctx.run()
+}
+
+/// The body of the response, or the text of the failure.
+fn outcome(r: Result<Response, FetchError>) -> String {
+    if r.isErr() { return describe(r.unwrapErr()) }
+    return r.unwrap().body.clone()
+}
+
+define OK = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+
+fn reuse(t: *T) {
+    local ctx = FiberContext()
+    local s = Script(&ctx)
+    s.add("HTTP/1.1 200 OK\r\nX-A: 1\r\nContent-Length: 5\r\n\r\nfirst")
+    s.add("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;x=y\r\nsec\r\n3\r\nond\r\n0\r\nTrailer: 1\r\n\r\n")
+    s.add("HTTP/1.1 204 No Content\r\n\r\n")
+    s.add("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 404 Not Found\r\nContent-Length: 4\r\n\r\ngone")
+    s.add("HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n")
+    play(&ctx, &s, || {
+        local client = Client(&ctx)
+        local first = client.get(&s.url("/1?q")).unwrap()
+        expectEq(t, first.status, 200)
+        expectEqStr(t, first.header("x-a").asStr(), "1")
+        expectEqStr(t, first.body.asStr(), "first")
+        expectEqStr(t, outcome(client.get(&s.url("/2"))).asStr(), "second")
+        local put = Request("PUT", &s.url("/3"))
+        put.body = String("payload")
+        expectEq(t, client.send(&put).unwrap().status, 204)
+        local missing = client.get(&s.url("/4")).unwrap()
+        expectEq(t, missing.status, 404)
+        expectEqStr(t, missing.body.asStr(), "gone")
+        expectEq(t, client.send(&Request("HEAD", &s.url("/5"))).unwrap().body.length() as i64, 0)
+        expectEq(t, client.dialed as i64, 1)
+    })
+    expectEq(t, s.connections as i64, 1)
+    expectTrue(t, s.heads.get(0).startsWith("GET /1?q HTTP/1.1\nHost: 127.0.0.1:"))
+    expectEqStr(t, s.bodies.get(2).asStr(), "payload")
+}
+
+fn closing(t: *T) {
+    local ctx = FiberContext()
+    local s = Script(&ctx)
+    s.add("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok<close>")
+    s.add("HTTP/1.1 200 OK\r\n\r\nuntil the end<close>")
+    s.add("HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok")
+    s.add("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok and more")
+    s.add(OK)
+    play(&ctx, &s, || {
+        local client = Client(&ctx)
+        expectEqStr(t, outcome(client.get(&s.url("/"))).asStr(), "ok")
+        expectEqStr(t, outcome(client.get(&s.url("/"))).asStr(), "until the end")
+        for i in 0..3 { expectEqStr(t, outcome(client.get(&s.url("/"))).asStr(), "ok") }
+        expectEq(t, client.dialed as i64, 5)
+    })
+}
+
+/// The server ended the connection while it was idle: the client sees it and connects again, for a POST too.
+fn idleEnd(t: *T) {
+    local ctx = FiberContext()
+    local s = Script(&ctx)
+    s.add("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok<close>")
+    s.add(OK)
+    play(&ctx, &s, || {
+        local client = Client(&ctx)
+        expectEqStr(t, outcome(client.get(&s.url("/"))).asStr(), "ok")
+        ctx.sleepFor(20)
+        expectEqStr(t, outcome(client.send(&Request("POST", &s.url("/")))).asStr(), "ok")
+        expectEq(t, client.dialed as i64, 2)
+    })
+}
+
+/// The server ends a used connection when the next request comes. A GET goes out again; a POST and a conditional PUT do not.
+fn repeating(t: *T) {
+    local ctx = FiberContext()
+    local s = Script(&ctx)
+    s.add(OK)
+    s.add("")
+    s.add(OK)       // the GET again
+    s.add("")
+    s.add(OK)
+    s.add("")
+    play(&ctx, &s, || {
+        local client = Client(&ctx)
+        expectEqStr(t, outcome(client.get(&s.url("/"))).asStr(), "ok")
+        expectEqStr(t, outcome(client.get(&s.url("/"))).asStr(), "ok")
+        expectEqStr(t, outcome(client.send(&Request("POST", &s.url("/")))).asStr(), "the connection ended early")
+        expectEqStr(t, outcome(client.get(&s.url("/"))).asStr(), "ok")
+        local put = Request("PUT", &s.url("/"))
+        put.headers.add("If-None-Match", "*")
+        expectEqStr(t, outcome(client.send(&put)).asStr(), "the connection ended early")
+    })
+    expectEq(t, s.heads.length() as i64, 6)
+}
+
+fn failures(t: *T) {
+    local ctx = FiberContext()
+    local s = Script(&ctx)
+    s.add("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nshort<close>")
+    s.add("SSH-2.0-OpenSSH\r\n\r\n")
+    s.add("HTTP/1.1 200 OK\r\nContent-Length: 2000\r\n\r\n")
+    s.add("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7d0\r\n")
+    s.add("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nokay\r\n0\r\n\r\n")
+    s.add("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nwait")
+    play(&ctx, &s, || {
+        local client = Client(&ctx)
+        client.maxBody = 1000
+        client.timeoutMs = 300
+        local want = ["the connection ended early", "malformed response", "the response is too large", "the response is too large",
+            "malformed response", "timed out"]
+        for text in want { expectEqStr(t, outcome(client.get(&s.url("/"))).asStr(), *text) }
+        expectEqStr(t, outcome(client.get(&String("ftp://a/"))).asStr(), "not an http:// or https:// URL")
+        client.timeoutMs = 10000            // Windows tries a refused connection again for about 2 s
+        expectEqStr(t, outcome(client.get(&String("http://127.0.0.1:1/"))).asStr(), "could not connect")
+        expectEq(t, client.idle.length() as i64, 0)
+    })
+}
+
+/// 40 requests at once get a connection each, and only `maxIdle` of them stay.
+fn together(t: *T) {
+    local ctx = FiberContext()
+    local s = Script(&ctx)
+    for i in 0..41 { s.add(OK) }
+    local good = 0
+    play(&ctx, &s, || {
+        local client = Client(&ctx)
+        client.maxIdle = 4
+        local (c, server, count) = (&client, &s, &good)
+        local tasks = Vec<Task>()
+        for i in 0..40 {
+            tasks.push(ctx.spawn(move || { if outcome(c.get(&server.url("/"))).equals("ok") { *count += 1 } }))
+        }
+        for task in tasks { task.join() }
+        expectEq(t, client.dialed as i64, 40)
+        expectEq(t, client.idle.length() as i64, 4)
+        client.get(&s.url("/")).unwrap()
+        expectEq(t, client.dialed as i64, 40)
+        client.idleMs = -1
+        client.prune()
+        expectEq(t, client.idle.length() as i64, 0)
+    })
+    expectEq(t, good, 40)
+}
+
+/// A body far larger than the buffers of the sockets, both ways.
+fn large(t: *T) {
+    local ctx = FiberContext()
+    local s = Script(&ctx)
+    local body = String(5000000 as usize, b'x')
+    local answer = format("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.length())
+    answer.append(&body)
+    s.answers.push(answer)
+    play(&ctx, &s, || {
+        local client = Client(&ctx)
+        local put = Request("PUT", &s.url("/"))
+        put.body = body.clone()
+        expectTrue(t, client.send(&put).unwrap().body.equals(&body))
+    })
+    expectTrue(t, s.bodies.get(0).equals(&body))
+}
+
+/// A server that refuses a large body before it read it: the answer counts, not the broken write.
+fn earlyRefusal(t: *T) {
+    local ctx = FiberContext()
+    local l = listenTcp(&ctx, String("127.0.0.1"), 0).unwrap()
+    local port = l.port()
+    ctx.spawn(|| {
+        local c = l.accept().unwrap()
+        c.readLine(1000)
+        c.write(String("HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\n\r\nno"))
+        c.finish()
+        local rest = String()
+        c.readAll(&rest)
+    })
+    ctx.spawn(|| {
+        local client = Client(&ctx)
+        local put = Request("PUT", &format("http://127.0.0.1:{}/", port))
+        put.body = String(3000000 as usize, b'x')
+        expectEq(t, client.send(&put).unwrap().status, 403)
+    })
+    ctx.run()
+}
+
+@entry fn main() -> i32 {
+    local s = Suite { }
+    suiteInit(&s)
+    test(&s, "keeps one connection for requests in a row", reuse)
+    test(&s, "connects again after an answer that ends the connection", closing)
+    test(&s, "notices that the server closed an idle connection", idleEnd)
+    test(&s, "repeats only what may be repeated", repeating)
+    test(&s, "tells failures apart", failures)
+    test(&s, "serves many fibers", together)
+    test(&s, "moves large bodies", large)
+    test(&s, "reads an answer that comes before the body is sent", earlyRefusal)
+    return suiteRun(&s)
+}
