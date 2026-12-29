@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.1](https://github.com/hasirciogluhq/xl-fetch/compare/v0.2.0...v0.2.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* use xl-fiber v0.8.1 and xl-http v0.6.1 ([#4](https://github.com/hasirciogluhq/xl-fetch/issues/4)) ([658698a](https://github.com/hasirciogluhq/xl-fetch/commit/658698a9834a41345837f1054492a784f088459c))
+
 ## [0.2.0](https://github.com/hasirciogluhq/xl-fetch/compare/v0.1.0...v0.2.0) (2026-12-26)
 
 
